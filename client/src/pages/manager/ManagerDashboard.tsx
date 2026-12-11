@@ -32,7 +32,13 @@ import {
   CartesianGrid,
   Cell,
 } from 'recharts';
-import { apiFetch, createSocketConnection, formatMoney, formatTimeAgo } from '../../api/client';
+import {
+  apiFetch,
+  createSocketConnection,
+  formatMoney,
+  formatTimeAgo,
+  resolveAssetUrl,
+} from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 
 type ManagerSection =
@@ -1201,7 +1207,7 @@ export function ManagerDashboard() {
                   return (
                     <div key={String(item.id)} className="bg-white rounded-2xl border border-[#EFE5DF] p-4 flex gap-3">
                       <img
-                        src={String(item.image_url)}
+                        src={resolveAssetUrl(String(item.image_url))}
                         alt={String(item.name)}
                         className="w-20 h-20 rounded-xl object-cover shrink-0 bg-stone-100"
                       />

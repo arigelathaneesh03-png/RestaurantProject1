@@ -28,6 +28,7 @@ import {
   formatMoney,
   formatTimeAgo,
   newIdempotencyKey,
+  resolveAssetUrl,
 } from '../../api/client';
 import { QrCameraScanner } from '../../components/QrCameraScanner';
 
@@ -979,7 +980,7 @@ export function CustomerApp() {
                 <div key={c.item.id} className="bg-white rounded-2xl border border-stone-200 p-3 space-y-2">
                   <div className="flex items-center gap-3">
                     <img
-                      src={c.item.image_url}
+                      src={resolveAssetUrl(c.item.image_url)}
                       alt={c.item.name}
                       className="w-14 h-14 rounded-xl object-cover bg-stone-100 shrink-0"
                     />
@@ -1223,7 +1224,7 @@ export function CustomerApp() {
                   >
                     <div className="relative">
                       <img
-                        src={item.image_url}
+                        src={resolveAssetUrl(item.image_url)}
                         alt={item.name}
                         className="w-full h-24 rounded-xl object-cover bg-stone-100"
                       />
@@ -1424,7 +1425,7 @@ export function CustomerApp() {
                     <div>
                       <div className="relative">
                         <img
-                          src={item.image_url}
+                          src={resolveAssetUrl(item.image_url)}
                           alt={item.name}
                           className="w-full h-24 rounded-xl object-cover bg-stone-100"
                         />
@@ -2085,7 +2086,7 @@ export function CustomerApp() {
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <img
-                      src={sItem.image_url}
+                      src={resolveAssetUrl(sItem.image_url)}
                       alt={sItem.name}
                       className="w-11 h-11 rounded-xl object-cover shrink-0"
                     />

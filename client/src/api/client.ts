@@ -1,5 +1,20 @@
 import { io, Socket } from 'socket.io-client';
 
+export const API_BASE_URL = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(url: string): string {
+  if (/^https?:\/\//i.test(url)) return url;
+  if (!API_BASE_URL) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
+}
+
+export function resolveAssetUrl(url?: string | null): string {
+  if (!url) return '';
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  if (!API_BASE_URL) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
+}
+
 export class ApiError extends Error {
   status: number;
   data: Record<string, unknown>;
@@ -28,7 +43,7 @@ export async function apiFetch<T>(
     finalHeaders.set('Authorization', `Bearer ${staffToken}`);
   }
 
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     ...rest,
     headers: finalHeaders,
     body,
@@ -80,7 +95,7 @@ export function createSocketConnection(auth: {
   staffToken?: string | null;
   customerToken?: string | null;
 }): Socket {
-  return io('/', {
+  return io(API_BASE_URL || '/', {
     path: '/socket.io',
     withCredentials: true,
     auth: {
