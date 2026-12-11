@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+uploads/menu/
+.env
+*.log
+**/.env
+*.tsbuildinfo

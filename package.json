@@ -1,0 +1,14 @@
+{
+  "name": "res-restaurant-management-system",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:server": "npm.cmd --prefix server run dev",
+    "dev:client": "npm.cmd --prefix client run dev",
+    "build:server": "npm.cmd --prefix server run build",
+    "build:client": "npm.cmd --prefix client run build",
+    "build": "npm.cmd run build:server && npm.cmd run build:client",
+    "test:server": "npm.cmd --prefix server test",
+    "seed": "npm.cmd --prefix server run seed"
+  }
+}
