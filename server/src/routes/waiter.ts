@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { getDb, runInTransaction } from '../db/connection.js';
 import { AuthenticatedRequest, requireStaffAuth } from '../middleware/auth.js';
 import { generateNumericOtp, sha256Hex } from '../services/crypto.js';
-import { emitRealtimeEvent, notifyAndEmit } from '../realtime/socket.js';
+import {
+  disconnectCustomerSessionSockets,
+  emitRealtimeEvent,
+  notifyAndEmit,
+  scheduleDisconnectCustomerSessionSockets,
+} from '../realtime/socket.js';
 
 export const waiterRouter = Router();
 
@@ -186,16 +191,28 @@ waiterRouter.post('/sessions/:sessionId/verify', (req: AuthenticatedRequest, res
       return { ok: false as const, code: 404, error: 'Customer session not found' };
     }
 
-    if (sess.status === 'VERIFIED' || sess.status === 'CLOSED') {
-      return { ok: false as const, code: 409, error: `Session is already ${sess.status}` };
+    if (!['PENDING_VERIFICATION', 'OTP_SENT'].includes(sess.status)) {
+      return {
+        ok: false as const,
+        code: 409,
+        error: `Cannot verify or issue OTP for session in ${sess.status} state.`,
+      };
     }
 
     if (parsed.data.action === 'REJECT') {
       tx.prepare(
         `UPDATE customer_sessions
-         SET status = 'REJECTED', verified_by_waiter_id = ?, closed_at = datetime('now')
+         SET status = 'REJECTED',
+             session_token_hash = NULL,
+             verified_by_waiter_id = ?,
+             closed_at = datetime('now')
          WHERE id = ?`
       ).run(staff.userId, sessionId);
+
+      tx.prepare(
+        `UPDATE otp_verifications SET attempts = max_attempts
+         WHERE session_id = ? AND verified_at IS NULL`
+      ).run(sessionId);
 
       return {
         ok: true as const,
@@ -257,6 +274,7 @@ waiterRouter.post('/sessions/:sessionId/verify', (req: AuthenticatedRequest, res
     emitRealtimeEvent(staff.restaurantId, { roles: ['WAITER', 'MANAGER'] }, 'waiter:queue_updated', {
       sessionId,
     });
+    scheduleDisconnectCustomerSessionSockets(sessionId, 'session_rejected', 100);
     res.json({ ok: true, status: 'REJECTED' });
     return;
   }
@@ -309,16 +327,59 @@ waiterRouter.patch('/tables/:tableId/status', (req: AuthenticatedRequest, res) =
   const staff = req.staffUser!;
   const db = getDb();
 
-  const updated = db
-    .prepare(
-      `UPDATE tables SET status = ?, updated_at = datetime('now')
-       WHERE id = ? AND restaurant_id = ?`
-    )
-    .run(parsed.data.status, tableId, staff.restaurantId);
+  const outcome = runInTransaction((tx) => {
+    const updated = tx
+      .prepare(
+        `UPDATE tables SET status = ?, updated_at = datetime('now')
+         WHERE id = ? AND restaurant_id = ?`
+      )
+      .run(parsed.data.status, tableId, staff.restaurantId);
 
-  if (updated.changes === 0) {
+    if (updated.changes === 0) {
+      return { found: false as const, closedSessionIds: [] as number[] };
+    }
+
+    let closedSessionIds: number[] = [];
+    if (parsed.data.status === 'AVAILABLE') {
+      const openRows = tx
+        .prepare(
+          `SELECT id FROM customer_sessions
+           WHERE table_id = ? AND restaurant_id = ?
+             AND status IN ('PENDING_VERIFICATION', 'OTP_SENT', 'VERIFIED', 'BILL_REQUESTED')`
+        )
+        .all(tableId, staff.restaurantId) as Array<{ id: number }>;
+      closedSessionIds = openRows.map((r) => r.id);
+
+      if (closedSessionIds.length > 0) {
+        tx.prepare(
+          `UPDATE customer_sessions
+           SET status = 'CLOSED',
+               session_token_hash = NULL,
+               closed_at = datetime('now')
+           WHERE table_id = ? AND restaurant_id = ?
+             AND status IN ('PENDING_VERIFICATION', 'OTP_SENT', 'VERIFIED', 'BILL_REQUESTED')`
+        ).run(tableId, staff.restaurantId);
+
+        const lockOtp = tx.prepare(
+          `UPDATE otp_verifications SET attempts = max_attempts
+           WHERE session_id = ? AND verified_at IS NULL`
+        );
+        for (const sid of closedSessionIds) {
+          lockOtp.run(sid);
+        }
+      }
+    }
+
+    return { found: true as const, closedSessionIds };
+  }, db);
+
+  if (!outcome.found) {
     res.status(404).json({ error: 'Table not found' });
     return;
+  }
+
+  for (const sid of outcome.closedSessionIds) {
+    disconnectCustomerSessionSockets(sid, 'table_reset');
   }
 
   emitRealtimeEvent(

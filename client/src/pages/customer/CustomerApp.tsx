@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import {
@@ -174,6 +174,27 @@ function StepDots({ step }: { step: 1 | 2 | 3 }) {
   );
 }
 
+function extractQrPayloadFromSearch(params: URLSearchParams): string | null {
+  const embeddedQr = params.get('qr');
+  if (embeddedQr && embeddedQr.trim()) {
+    return embeddedQr.trim();
+  }
+  const restaurantId = params.get('restaurantId');
+  const tableId = params.get('tableId');
+  const qrToken = params.get('qrToken');
+  const signature = params.get('signature');
+  if (restaurantId && tableId && qrToken && signature) {
+    const forwardParams = new URLSearchParams({
+      restaurantId,
+      tableId,
+      qrToken,
+      signature,
+    });
+    return `${window.location.origin}/customer?${forwardParams.toString()}`;
+  }
+  return null;
+}
+
 export function CustomerApp() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [customerToken, setCustomerToken] = useState<string | null>(() =>
@@ -253,6 +274,8 @@ export function CustomerApp() {
   const [quizChoice, setQuizChoice] = useState<number | null>(null);
   const [quizScore, setQuizScore] = useState(0);
 
+  const handledUrlQrRef = useRef<string | null>(null);
+
   const loadSessionAndMenu = useCallback(async (tok: string | null) => {
     if (!tok) return;
     try {
@@ -280,45 +303,59 @@ export function CustomerApp() {
       });
       setQuizzes(qData.questions);
     } catch {
-      localStorage.removeItem(CUSTOMER_TOKEN_KEY);
-      setCustomerToken(null);
-      setSessionData(null);
+      if (localStorage.getItem(CUSTOMER_TOKEN_KEY) === tok) {
+        localStorage.removeItem(CUSTOMER_TOKEN_KEY);
+        setCustomerToken(null);
+        setSessionData(null);
+      }
     }
   }, []);
 
   useEffect(() => {
+    if (extractQrPayloadFromSearch(searchParams)) return;
     void loadSessionAndMenu(customerToken);
-  }, [customerToken, loadSessionAndMenu]);
+  }, [customerToken, loadSessionAndMenu, searchParams]);
 
   const handleQrDecoded = useCallback(async (decodedText: string) => {
     setBannerError('');
     setBannerInfo('');
     setLoading(true);
     try {
+      const existingToken = localStorage.getItem(CUSTOMER_TOKEN_KEY);
       const res = await apiFetch<{
         sessionId: number;
         status: string;
         token: string;
       }>('/api/customer/qr/verify', {
         method: 'POST',
+        customerToken: existingToken,
         body: JSON.stringify({ qrPayload: decodedText }),
       });
+      const prevSessionId = sessionData?.session.id;
       localStorage.setItem(CUSTOMER_TOKEN_KEY, res.token);
+      if (prevSessionId && prevSessionId !== res.sessionId) {
+        setSessionData(null);
+        setCart([]);
+        setReviewOpen(false);
+        setFeedbackSubmitted(false);
+      }
       setCustomerToken(res.token);
       setShowReadyPopup(res.status === 'PENDING_VERIFICATION');
       setVerificationRequested(false);
+      await loadSessionAndMenu(res.token);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Invalid QR code');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadSessionAndMenu, sessionData?.session.id]);
 
   useEffect(() => {
-    const qrParam = searchParams.get('qr');
-    if (qrParam) {
+    const incomingQr = extractQrPayloadFromSearch(searchParams);
+    if (incomingQr && handledUrlQrRef.current !== incomingQr) {
+      handledUrlQrRef.current = incomingQr;
       setSearchParams({}, { replace: true });
-      void handleQrDecoded(qrParam);
+      void handleQrDecoded(incomingQr);
     }
   }, [searchParams, setSearchParams, handleQrDecoded]);
 
@@ -394,14 +431,18 @@ export function CustomerApp() {
     setBannerError('');
     setLoading(true);
     try {
-      await apiFetch('/api/customer/verify-otp', {
+      const res = await apiFetch<{ verified: boolean; status: string; token?: string }>('/api/customer/verify-otp', {
         method: 'POST',
         customerToken,
         body: JSON.stringify({ otp: otpInput.trim() }),
       });
       setOtpInput('');
+      if (res.token) {
+        localStorage.setItem(CUSTOMER_TOKEN_KEY, res.token);
+        setCustomerToken(res.token);
+      }
       setBannerInfo('OTP verified! Make your selection.');
-      await loadSessionAndMenu(customerToken);
+      await loadSessionAndMenu(res.token ?? customerToken);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'OTP verification failed');
     } finally {
@@ -742,14 +783,27 @@ export function CustomerApp() {
     }
   };
 
-  const resetTableSession = () => {
-    localStorage.removeItem(CUSTOMER_TOKEN_KEY);
-    setCustomerToken(null);
-    setSessionData(null);
-    setCart([]);
-    setReviewOpen(false);
-    setBannerError('');
-    setBannerInfo('');
+  const resetTableSession = async () => {
+    const activeToken = customerToken;
+    try {
+      if (activeToken) {
+        await apiFetch('/api/customer/logout', {
+          method: 'POST',
+          customerToken: activeToken,
+        });
+      }
+    } catch {
+      // Ignore errors if session already expired, closed, or revoked
+    } finally {
+      handledUrlQrRef.current = null;
+      localStorage.removeItem(CUSTOMER_TOKEN_KEY);
+      setCustomerToken(null);
+      setSessionData(null);
+      setCart([]);
+      setReviewOpen(false);
+      setBannerError('');
+      setBannerInfo('');
+    }
   };
 
   // SCREEN 1 (Reference 2): Dark Atmospheric QR Scanner
@@ -803,7 +857,7 @@ export function CustomerApp() {
           </div>
           <button
             type="button"
-            onClick={resetTableSession}
+            onClick={() => void resetTableSession()}
             className="px-3 py-1 rounded-full bg-rose-50 text-rose-600 text-xs font-bold cursor-pointer"
           >
             Scan Again
@@ -832,7 +886,7 @@ export function CustomerApp() {
               </p>
               <button
                 type="button"
-                onClick={resetTableSession}
+                onClick={() => void resetTableSession()}
                 className="w-full py-3 rounded-full bg-rose-600 text-white text-sm font-bold cursor-pointer"
               >
                 Scan QR Again
@@ -1199,7 +1253,7 @@ export function CustomerApp() {
               </div>
               <button
                 type="button"
-                onClick={resetTableSession}
+                onClick={() => void resetTableSession()}
                 className="px-3 py-1.5 rounded-xl bg-rose-50 text-rose-600 text-xs font-bold flex items-center gap-1 cursor-pointer"
               >
                 Scan Again <QrCode className="w-3.5 h-3.5" />

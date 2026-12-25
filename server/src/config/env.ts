@@ -3,16 +3,72 @@ import dotenv from 'dotenv';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
+const DEV_FALLBACK_SECRETS = {
+  JWT_SECRET: 'res-dev-jwt-secret-change-in-production',
+  QR_HMAC_SECRET: 'res-dev-qr-hmac-secret-change-in-production',
+  CUSTOMER_SESSION_SECRET: 'res-dev-customer-session-secret-change-in-production',
+} as const;
+
+type RequiredSecretKey = keyof typeof DEV_FALLBACK_SECRETS;
+
+const KNOWN_INSECURE_SECRETS = new Set<string>(Object.values(DEV_FALLBACK_SECRETS));
+
+export function validateProductionSecrets(sourceEnv: NodeJS.ProcessEnv = process.env): void {
+  const nodeEnv = (sourceEnv.NODE_ENV ?? 'development').trim().toLowerCase();
+  if (nodeEnv !== 'production') {
+    return;
+  }
+
+  const requiredKeys: RequiredSecretKey[] = ['JWT_SECRET', 'QR_HMAC_SECRET', 'CUSTOMER_SESSION_SECRET'];
+  const invalidVars: string[] = [];
+
+  for (const key of requiredKeys) {
+    const raw = sourceEnv[key];
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) {
+      invalidVars.push(`${key} (missing or empty)`);
+    } else if (KNOWN_INSECURE_SECRETS.has(trimmed)) {
+      invalidVars.push(`${key} (uses development fallback value)`);
+    }
+  }
+
+  if (invalidVars.length > 0) {
+    throw new Error(
+      `[RES Security] Refusing to start in production mode. Invalid or missing required environment variable(s): ${invalidVars.join(', ')}.`
+    );
+  }
+}
+
+function readCryptographicSecret(key: RequiredSecretKey): string {
+  const trimmed = (process.env[key] ?? '').trim();
+  if (trimmed) {
+    return trimmed;
+  }
+  const isProd = (process.env.NODE_ENV ?? 'development').trim().toLowerCase() === 'production';
+  return isProd ? '' : DEV_FALLBACK_SECRETS[key];
+}
+
+validateProductionSecrets(process.env);
+
+const rawClientOrigin = (process.env.CLIENT_ORIGIN ?? 'http://localhost:5173')
+  .trim()
+  .replace(/\/+$/, '');
+const defaultQrAppUrl = rawClientOrigin.startsWith('https://')
+  ? rawClientOrigin
+  : 'https://restaurantproject1-client.vercel.app';
+
 export const env = {
   port: Number(process.env.PORT ?? 4000),
-  nodeEnv: process.env.NODE_ENV ?? 'development',
-  clientOrigin: process.env.CLIENT_ORIGIN ?? 'http://localhost:5173',
+  nodeEnv: (process.env.NODE_ENV ?? 'development').trim(),
+  clientOrigin: rawClientOrigin,
+  qrAppUrl: (process.env.QR_APP_URL ?? process.env.PUBLIC_APP_URL ?? defaultQrAppUrl)
+    .trim()
+    .replace(/\/+$/, ''),
   dbPath: path.resolve(process.cwd(), process.env.DB_PATH ?? './data/res.db'),
   uploadsDir: path.resolve(process.cwd(), process.env.UPLOADS_DIR ?? './uploads'),
-  jwtSecret: process.env.JWT_SECRET ?? 'res-dev-jwt-secret-change-in-production',
-  qrHmacSecret: process.env.QR_HMAC_SECRET ?? 'res-dev-qr-hmac-secret-change-in-production',
-  customerSessionSecret:
-    process.env.CUSTOMER_SESSION_SECRET ?? 'res-dev-customer-session-secret-change-in-production',
+  jwtSecret: readCryptographicSecret('JWT_SECRET'),
+  qrHmacSecret: readCryptographicSecret('QR_HMAC_SECRET'),
+  customerSessionSecret: readCryptographicSecret('CUSTOMER_SESSION_SECRET'),
   phonePeMerchantId: (process.env.PHONEPE_MERCHANT_ID ?? '').trim(),
   phonePeSaltKey: (process.env.PHONEPE_SALT_KEY ?? '').trim(),
   phonePeSaltIndex: (process.env.PHONEPE_SALT_INDEX ?? '1').trim(),

@@ -116,7 +116,7 @@ export function requireCustomerSession(options: { allowPending?: boolean; allowC
         return;
       }
 
-      if (session.session_token_hash && session.session_token_hash !== sha256Hex(token)) {
+      if (!session.session_token_hash || session.session_token_hash !== sha256Hex(token)) {
         res.status(401).json({ error: 'Session token revoked or superseded' });
         return;
       }
@@ -128,6 +128,11 @@ export function requireCustomerSession(options: { allowPending?: boolean; allowC
 
       if (session.status === 'REJECTED') {
         res.status(403).json({ error: 'Table verification request was rejected by staff' });
+        return;
+      }
+
+      if (!options.allowPending && payload.phase === 'PENDING') {
+        res.status(403).json({ error: 'OTP verification required before accessing ordering' });
         return;
       }
 
@@ -144,5 +149,52 @@ export function requireCustomerSession(options: { allowPending?: boolean; allowC
     } catch {
       res.status(401).json({ error: 'Invalid or expired customer session token' });
     }
+  };
+}
+
+export function requireCustomerOrStaffAuth(options: {
+  customerOptions?: { allowPending?: boolean; allowClosed?: boolean };
+  staffRoles?: StaffRole[];
+} = {}) {
+  const customerAuth = requireCustomerSession(options.customerOptions);
+  const staffAuth = requireStaffAuth(...(options.staffRoles ?? []));
+
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    const hasCustomerHeader =
+      (typeof req.headers['x-customer-session'] === 'string' &&
+        req.headers['x-customer-session'].trim().length > 0) ||
+      (typeof req.headers['x-customer-authorization'] === 'string' &&
+        req.headers['x-customer-authorization'].trim().length > 0);
+    if (hasCustomerHeader) {
+      customerAuth(req, res, next);
+      return;
+    }
+
+    const hasStaffBearer =
+      typeof req.headers.authorization === 'string' &&
+      req.headers.authorization.startsWith('Bearer ') &&
+      req.headers.authorization.slice(7).trim().length > 0;
+    if (hasStaffBearer) {
+      staffAuth(req, res, next);
+      return;
+    }
+
+    const hasCustomerCookie =
+      typeof req.cookies?.res_customer_token === 'string' &&
+      req.cookies.res_customer_token.length > 0;
+    if (hasCustomerCookie) {
+      customerAuth(req, res, next);
+      return;
+    }
+
+    const hasStaffCookie =
+      typeof req.cookies?.res_staff_token === 'string' &&
+      req.cookies.res_staff_token.length > 0;
+    if (hasStaffCookie) {
+      staffAuth(req, res, next);
+      return;
+    }
+
+    res.status(401).json({ error: 'Authentication required' });
   };
 }

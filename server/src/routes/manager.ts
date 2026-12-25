@@ -10,7 +10,7 @@ import { getDb, runInTransaction } from '../db/connection.js';
 import { defaultCustomizationForCategory } from '../db/schema.js';
 import { AuthenticatedRequest, requireStaffAuth } from '../middleware/auth.js';
 import { buildQrString, hashPassword, signQrPayload } from '../services/crypto.js';
-import { emitRealtimeEvent } from '../realtime/socket.js';
+import { disconnectCustomerSessionSockets, emitRealtimeEvent } from '../realtime/socket.js';
 
 export const managerRouter = Router();
 
@@ -814,7 +814,7 @@ managerRouter.get('/qr-codes', async (req: AuthenticatedRequest, res) => {
         return { ...r, qrPayload: null, qrDataUrl: null };
       }
       const qrPayload = buildQrString(restaurantId, r.table_id, r.qr_token, r.signature);
-      const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 260, margin: 1 });
+      const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 260, margin: 2 });
       return {
         ...r,
         qrPayload,
@@ -863,7 +863,7 @@ managerRouter.post('/tables', async (req: AuthenticatedRequest, res) => {
     }, db);
 
     const qrPayload = buildQrString(restaurantId, created.tableId, created.qrToken, created.signature);
-    const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 260, margin: 1 });
+    const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 260, margin: 2 });
 
     res.status(201).json({ ...created, qrPayload, qrDataUrl });
   } catch {
@@ -886,6 +886,43 @@ managerRouter.post('/qr-codes/:tableId/rotate', async (req: AuthenticatedRequest
   }
 
   const rotated = runInTransaction((tx) => {
+    const oldQrIds = (
+      tx
+        .prepare('SELECT id FROM qr_codes WHERE table_id = ? AND restaurant_id = ?')
+        .all(tableId, restaurantId) as Array<{ id: number }>
+    ).map((r) => r.id);
+
+    let revokedSessionIds: number[] = [];
+    if (oldQrIds.length > 0) {
+      const openRows = tx
+        .prepare(
+          `SELECT id FROM customer_sessions
+           WHERE restaurant_id = ? AND table_id = ?
+             AND status IN ('PENDING_VERIFICATION', 'OTP_SENT', 'VERIFIED', 'BILL_REQUESTED')`
+        )
+        .all(restaurantId, tableId) as Array<{ id: number }>;
+      revokedSessionIds = openRows.map((r) => r.id);
+
+      if (revokedSessionIds.length > 0) {
+        tx.prepare(
+          `UPDATE customer_sessions
+           SET status = 'CLOSED',
+               session_token_hash = NULL,
+               closed_at = datetime('now')
+           WHERE restaurant_id = ? AND table_id = ?
+             AND status IN ('PENDING_VERIFICATION', 'OTP_SENT', 'VERIFIED', 'BILL_REQUESTED')`
+        ).run(restaurantId, tableId);
+
+        const lockOtp = tx.prepare(
+          `UPDATE otp_verifications SET attempts = max_attempts
+           WHERE session_id = ? AND verified_at IS NULL`
+        );
+        for (const sid of revokedSessionIds) {
+          lockOtp.run(sid);
+        }
+      }
+    }
+
     tx.prepare('UPDATE qr_codes SET is_active = 0 WHERE table_id = ? AND restaurant_id = ?').run(
       tableId,
       restaurantId
@@ -898,12 +935,18 @@ managerRouter.post('/qr-codes/:tableId/rotate', async (req: AuthenticatedRequest
       `INSERT INTO qr_codes (restaurant_id, table_id, qr_token, signature, is_active)
        VALUES (?, ?, ?, ?, 1)`
     ).run(restaurantId, tableId, qrToken, signature);
-    return { qrToken, signature };
+    return { qrToken, signature, revokedSessionIds };
   }, db);
 
+  for (const sid of rotated.revokedSessionIds) {
+    disconnectCustomerSessionSockets(sid, 'qr_rotated');
+  }
+
+  emitRealtimeEvent(restaurantId, { roles: ['WAITER', 'MANAGER'] }, 'table:updated', { tableId });
+
   const qrPayload = buildQrString(restaurantId, tableId, rotated.qrToken, rotated.signature);
-  const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 260, margin: 1 });
-  res.json({ tableId, ...rotated, qrPayload, qrDataUrl });
+  const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 260, margin: 2 });
+  res.json({ tableId, qrToken: rotated.qrToken, signature: rotated.signature, qrPayload, qrDataUrl });
 });
 
 // AI Recommendations — Strictly gated on real GEMINI_API_KEY and real DB data

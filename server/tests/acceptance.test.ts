@@ -4,12 +4,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import { spawn, spawnSync } from 'node:child_process';
 import { io as ioClient, Socket } from 'socket.io-client';
-import { env } from '../src/config/env.js';
+import { env, validateProductionSecrets } from '../src/config/env.js';
 import { closeDb, getDb } from '../src/db/connection.js';
 import { createApp } from '../src/index.js';
 import { initSocketServer } from '../src/realtime/socket.js';
-import { sha256Hex } from '../src/services/crypto.js';
+import {
+  buildQrString,
+  hashPassword,
+  sha256Hex,
+  signCustomerSessionJwt,
+  signQrPayload,
+} from '../src/services/crypto.js';
 
 const TEST_DB = path.resolve(process.cwd(), './data/test-acceptance.db');
 
@@ -147,10 +154,10 @@ test('Full 20-step End-to-End Acceptance Flow + Real-Time Sync + Negative Cases'
   );
   assert.equal(scanRes.status, 200);
   assert.equal(scanRes.data.status, 'PENDING_VERIFICATION');
-  const customerToken = scanRes.data.token;
+  let customerToken = scanRes.data.token;
   const sessionId = scanRes.data.sessionId;
 
-  const customerSocket = ioClient(baseUrl, { auth: { customerToken } });
+  let customerSocket = ioClient(baseUrl, { auth: { customerToken } });
   await waitForSocketEvent(customerSocket, 'connect');
 
   // Negative Test: Customer cannot access menu before OTP verification
@@ -204,13 +211,19 @@ test('Full 20-step End-to-End Acceptance Flow + Real-Time Sync + Negative Cases'
     staffToken: waiterToken,
     body: JSON.stringify({ action: 'ACCEPT' }),
   });
-  const verifyOtpOk = await api<{ verified: boolean }>('/api/customer/verify-otp', {
+  const verifyOtpOk = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
     method: 'POST',
     customerToken,
     body: JSON.stringify({ otp: freshWaiterVerify.data.otp }),
   });
   assert.equal(verifyOtpOk.status, 200);
   assert.equal(verifyOtpOk.data.verified, true);
+  assert.ok(verifyOtpOk.data.token && verifyOtpOk.data.token !== customerToken);
+  customerToken = verifyOtpOk.data.token;
+
+  customerSocket.disconnect();
+  customerSocket = ioClient(baseUrl, { auth: { customerToken } });
+  await waitForSocketEvent(customerSocket, 'connect');
 
   // Step 6: Customer accesses menu
   const menuRes = await api<{
@@ -445,7 +458,7 @@ test('OTP Attempt Lockout, Concurrent Multi-Table Orders, Socket Reconnect, Rese
     method: 'POST',
     body: JSON.stringify({ qrPayload: table2.qrPayload }),
   });
-  const token2 = scan2.data.token;
+  let token2 = scan2.data.token;
   const otp2Res = await api<{ otp: string }>(`/api/waiter/sessions/${scan2.data.sessionId}/verify`, {
     method: 'POST',
     staffToken: waiterToken,
@@ -473,37 +486,31 @@ test('OTP Attempt Lockout, Concurrent Multi-Table Orders, Socket Reconnect, Rese
     staffToken: waiterToken,
     body: JSON.stringify({ action: 'ACCEPT' }),
   });
-  assert.equal(
-    (
-      await api('/api/customer/verify-otp', {
-        method: 'POST',
-        customerToken: token2,
-        body: JSON.stringify({ otp: freshOtp2.data.otp }),
-      })
-    ).status,
-    200
-  );
+  const verify2Res = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: token2,
+    body: JSON.stringify({ otp: freshOtp2.data.otp }),
+  });
+  assert.equal(verify2Res.status, 200);
+  token2 = verify2Res.data.token;
 
   const scan3 = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
     method: 'POST',
     body: JSON.stringify({ qrPayload: table3.qrPayload }),
   });
-  const token3 = scan3.data.token;
+  let token3 = scan3.data.token;
   const otp3 = await api<{ otp: string }>(`/api/waiter/sessions/${scan3.data.sessionId}/verify`, {
     method: 'POST',
     staffToken: waiterToken,
     body: JSON.stringify({ action: 'ACCEPT' }),
   });
-  assert.equal(
-    (
-      await api('/api/customer/verify-otp', {
-        method: 'POST',
-        customerToken: token3,
-        body: JSON.stringify({ otp: otp3.data.otp }),
-      })
-    ).status,
-    200
-  );
+  const verify3Res = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: token3,
+    body: JSON.stringify({ otp: otp3.data.otp }),
+  });
+  assert.equal(verify3Res.status, 200);
+  token3 = verify3Res.data.token;
 
   // 2. Simultaneous orders from Table 2 & Table 3
   const menu2 = await api<{ items: Array<{ id: number; is_available: number }> }>('/api/customer/menu', {
@@ -592,7 +599,20 @@ test('OTP Attempt Lockout, Concurrent Multi-Table Orders, Socket Reconnect, Rese
   });
   assert.equal(updRest.status, 200);
 
-  const phonePeStatus = await api<{ code: string }>('/api/payments/phonepe/status/RES_TEST_123');
+  const unauthPhonePeStatus = await api<{ error: string }>('/api/payments/phonepe/status/RES_TEST_123');
+  assert.equal(unauthPhonePeStatus.status, 401);
+
+  const ownedTxnId = `RES_${t2Bill.id}_STATUS_GUARD`;
+  getDb()
+    .prepare(
+      `INSERT INTO payments (bill_id, restaurant_id, idempotency_key, method, amount_cents, status, provider_ref)
+       VALUES (?, 1, 'pp-status-guard-001', 'PHONEPE', 1000, 'PENDING', ?)`
+    )
+    .run(t2Bill.id, ownedTxnId);
+
+  const phonePeStatus = await api<{ code: string }>(`/api/payments/phonepe/status/${ownedTxnId}`, {
+    customerToken: token2,
+  });
   assert.equal(phonePeStatus.status, 503);
   assert.equal(phonePeStatus.data.code, 'CREDENTIALS_MISSING');
 });
@@ -626,17 +646,19 @@ test('Smart Food Combinations, Per-Dish Customization -> Chef & Waiter, AI Guard
     method: 'POST',
     body: JSON.stringify({ qrPayload: table4.qrPayload }),
   });
-  const customerToken = scan4.data.token;
+  let customerToken = scan4.data.token;
   const otp4 = await api<{ otp: string }>(`/api/waiter/sessions/${scan4.data.sessionId}/verify`, {
     method: 'POST',
     staffToken: waiterToken,
     body: JSON.stringify({ action: 'ACCEPT' }),
   });
-  await api('/api/customer/verify-otp', {
+  const verify4Res = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
     method: 'POST',
     customerToken,
     body: JSON.stringify({ otp: otp4.data.otp }),
   });
+  assert.equal(verify4Res.status, 200);
+  customerToken = verify4Res.data.token;
 
   // 1. Verify Per-Dish Customization Config (savory vs beverage)
   const menuRes = await api<{
@@ -810,5 +832,991 @@ test('Smart Food Combinations, Per-Dish Customization -> Chef & Waiter, AI Guard
     env.phonePeMerchantId = prevMerchant;
     env.phonePeSaltKey = prevSalt;
   }
+});
+
+test('Phase 1 Security Remediation: Payment Endpoint Authorization & Production Secret Validation', async () => {
+  const managerLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'manager@res.local', password: 'Password123!' }),
+  });
+  const managerToken = managerLogin.data.token;
+
+  const chefLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'chef@res.local', password: 'Password123!' }),
+  });
+  const chefToken = chefLogin.data.token;
+
+  const waiterLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'waiter@res.local', password: 'Password123!' }),
+  });
+  const waiterToken = waiterLogin.data.token;
+
+  // Set up two verified customer sessions on Table T5 and Table T6 in Restaurant 1
+  const qrRes = await api<{ tables: Array<{ table_id: number; table_number: string; qrPayload: string }> }>(
+    '/api/manager/qr-codes',
+    { staffToken: managerToken }
+  );
+  const table5 = qrRes.data.tables.find((t) => t.table_number === 'T5')!;
+  const table6 = qrRes.data.tables.find((t) => t.table_number === 'T6')!;
+
+  const scan5 = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table5.qrPayload }),
+  });
+  let token5 = scan5.data.token;
+
+  // Pending (unverified OTP) customer cannot initiate online payment
+  const db = getDb();
+  const pendingDummyBillId = 1;
+  const pendingInitAttempt = await api<{ error: string }>('/api/payments/online/initiate', {
+    method: 'POST',
+    customerToken: token5,
+    body: JSON.stringify({
+      billId: pendingDummyBillId,
+      method: 'UPI',
+      idempotencyKey: 'pending-init-attempt-001',
+    }),
+  });
+  assert.equal(pendingInitAttempt.status, 403);
+
+  const otp5 = await api<{ otp: string }>(`/api/waiter/sessions/${scan5.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  const verify5Res = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: token5,
+    body: JSON.stringify({ otp: otp5.data.otp }),
+  });
+  assert.equal(verify5Res.status, 200);
+  token5 = verify5Res.data.token;
+
+  const scan6 = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table6.qrPayload }),
+  });
+  let token6 = scan6.data.token;
+  const otp6 = await api<{ otp: string }>(`/api/waiter/sessions/${scan6.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  const verify6Res = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: token6,
+    body: JSON.stringify({ otp: otp6.data.otp }),
+  });
+  assert.equal(verify6Res.status, 200);
+  token6 = verify6Res.data.token;
+
+  const menu5 = await api<{ items: Array<{ id: number; is_available: number }> }>('/api/customer/menu', {
+    customerToken: token5,
+  });
+  const dishId = menu5.data.items.find((i) => i.is_available === 1)!.id;
+
+  await api('/api/customer/orders', {
+    method: 'POST',
+    customerToken: token5,
+    body: JSON.stringify({
+      idempotencyKey: 'sec-ord-t5-001',
+      items: [{ foodItemId: dishId, quantity: 1 }],
+    }),
+  });
+  await api('/api/customer/orders', {
+    method: 'POST',
+    customerToken: token6,
+    body: JSON.stringify({
+      idempotencyKey: 'sec-ord-t6-001',
+      items: [{ foodItemId: dishId, quantity: 1 }],
+    }),
+  });
+
+  const sess5 = await api<{ bill: { id: number; total_cents: number } }>('/api/customer/session', {
+    customerToken: token5,
+  });
+  const sess6 = await api<{ bill: { id: number; total_cents: number } }>('/api/customer/session', {
+    customerToken: token6,
+  });
+  const bill5Id = sess5.data.bill.id;
+  const bill6Id = sess6.data.bill.id;
+
+  // Insert PhonePe payment records for T5 and T6 to test status ownership
+  const txn5 = `RES_${bill5Id}_SEC_T5`;
+  const txn6 = `RES_${bill6Id}_SEC_T6`;
+  db.prepare(
+    `INSERT INTO payments (bill_id, restaurant_id, idempotency_key, method, amount_cents, status, provider_ref)
+     VALUES (?, 1, 'sec-pp-t5-001', 'PHONEPE', ?, 'PENDING', ?)`
+  ).run(bill5Id, sess5.data.bill.total_cents, txn5);
+  db.prepare(
+    `INSERT INTO payments (bill_id, restaurant_id, idempotency_key, method, amount_cents, status, provider_ref)
+     VALUES (?, 1, 'sec-pp-t6-001', 'PHONEPE', ?, 'PENDING', ?)`
+  ).run(bill6Id, sess6.data.bill.total_cents, txn6);
+
+  // Set up Restaurant 2 with its own table, verified customer session, bill, and payment
+  const rest2Res = db
+    .prepare(
+      `INSERT INTO restaurants (name, slug, address, phone, currency, tax_rate)
+       VALUES ('Coastal Spice', 'coastal-spice', '10 Beach Rd', '+91 80 9999 0000', 'INR', 0.05)`
+    )
+    .run();
+  const rest2Id = Number(rest2Res.lastInsertRowid);
+  const tbl2Res = db
+    .prepare("INSERT INTO tables (restaurant_id, table_number, capacity, status) VALUES (?, 'R2-T1', 4, 'OCCUPIED')")
+    .run(rest2Id);
+  const rest2TableId = Number(tbl2Res.lastInsertRowid);
+  const qr2Tok = `qr_${rest2Id}_r2t1_${crypto.randomBytes(4).toString('hex')}`;
+  const qr2Sig = signQrPayload(rest2Id, rest2TableId, qr2Tok);
+  // Ensure helper import is valid even if qr payload isn't scanned directly
+  assert.ok(buildQrString(rest2Id, rest2TableId, qr2Tok, qr2Sig).includes(qr2Tok));
+  const qr2Res = db
+    .prepare('INSERT INTO qr_codes (restaurant_id, table_id, qr_token, signature, is_active) VALUES (?, ?, ?, ?, 1)')
+    .run(rest2Id, rest2TableId, qr2Tok, qr2Sig);
+  const rest2SessRes = db
+    .prepare(
+      `INSERT INTO customer_sessions (restaurant_id, table_id, qr_code_id, guest_name, status)
+       VALUES (?, ?, ?, 'R2 Guest', 'VERIFIED')`
+    )
+    .run(rest2Id, rest2TableId, Number(qr2Res.lastInsertRowid));
+  const rest2SessionId = Number(rest2SessRes.lastInsertRowid);
+  const rest2Token = signCustomerSessionJwt({
+    sessionId: rest2SessionId,
+    restaurantId: rest2Id,
+    tableId: rest2TableId,
+    role: 'CUSTOMER',
+  });
+  db.prepare('UPDATE customer_sessions SET session_token_hash = ? WHERE id = ?').run(
+    sha256Hex(rest2Token),
+    rest2SessionId
+  );
+  const rest2BillRes = db
+    .prepare(
+      `INSERT INTO bills (restaurant_id, session_id, table_id, subtotal_cents, discount_cents, tax_cents, tip_cents, total_cents, status)
+       VALUES (?, ?, ?, 50000, 0, 2500, 0, 52500, 'PENDING_PAYMENT')`
+    )
+    .run(rest2Id, rest2SessionId, rest2TableId);
+  const rest2BillId = Number(rest2BillRes.lastInsertRowid);
+  const rest2Txn = `RES_${rest2BillId}_SEC_R2`;
+  db.prepare(
+    `INSERT INTO payments (bill_id, restaurant_id, idempotency_key, method, amount_cents, status, provider_ref)
+     VALUES (?, ?, 'sec-pp-r2-001', 'PHONEPE', 52500, 'PENDING', ?)`
+  ).run(rest2BillId, rest2Id, rest2Txn);
+
+  // Also ensure a staff user exists in Restaurant 2 for cash payment baseline check (waiter of rest1 cannot touch rest2)
+  const waiterRoleId = (db.prepare("SELECT id FROM roles WHERE name = 'WAITER'").get() as { id: number }).id;
+  db.prepare(
+    "INSERT INTO users (restaurant_id, role_id, email, password_hash, is_active) VALUES (?, ?, 'r2waiter@res.local', ?, 1)"
+  ).run(rest2Id, waiterRoleId, hashPassword('Password123!'));
+
+  const prevUpi = env.upiVpa;
+  try {
+    env.upiVpa = 'saffronember@icici';
+
+    // 1. Unauthorized payment initiation -> 401
+    const unauthInit = await api<{ error: string }>('/api/payments/online/initiate', {
+      method: 'POST',
+      body: JSON.stringify({
+        billId: bill5Id,
+        method: 'UPI',
+        idempotencyKey: 'unauth-init-001',
+      }),
+    });
+    assert.equal(unauthInit.status, 401);
+
+    // 2. Chef role cannot initiate payment or check PhonePe status -> 403
+    const chefInit = await api<{ error: string }>('/api/payments/online/initiate', {
+      method: 'POST',
+      staffToken: chefToken,
+      body: JSON.stringify({
+        billId: bill5Id,
+        method: 'UPI',
+        idempotencyKey: 'chef-init-001',
+      }),
+    });
+    assert.equal(chefInit.status, 403);
+
+    const chefStatus = await api<{ error: string }>(`/api/payments/phonepe/status/${txn5}`, {
+      staffToken: chefToken,
+    });
+    assert.equal(chefStatus.status, 403);
+
+    // 3. Cross-table payment access -> 403
+    const crossTableInit = await api<{ error: string }>('/api/payments/online/initiate', {
+      method: 'POST',
+      customerToken: token5,
+      body: JSON.stringify({
+        billId: bill6Id,
+        method: 'UPI',
+        idempotencyKey: 'cross-table-init-001',
+      }),
+    });
+    assert.equal(crossTableInit.status, 403);
+
+    const crossTableStatus = await api<{ error: string }>(`/api/payments/phonepe/status/${txn6}`, {
+      customerToken: token5,
+    });
+    assert.equal(crossTableStatus.status, 403);
+
+    // 4. Cross-restaurant payment access (customer & staff) -> 403
+    const crossRestCustInit = await api<{ error: string }>('/api/payments/online/initiate', {
+      method: 'POST',
+      customerToken: token5,
+      body: JSON.stringify({
+        billId: rest2BillId,
+        method: 'UPI',
+        idempotencyKey: 'cross-rest-cust-init-001',
+      }),
+    });
+    assert.equal(crossRestCustInit.status, 403);
+
+    const crossRestStaffInit = await api<{ error: string }>('/api/payments/online/initiate', {
+      method: 'POST',
+      staffToken: waiterToken,
+      body: JSON.stringify({
+        billId: rest2BillId,
+        method: 'UPI',
+        idempotencyKey: 'cross-rest-staff-init-001',
+      }),
+    });
+    assert.equal(crossRestStaffInit.status, 403);
+
+    const crossRestCustStatus = await api<{ error: string }>(`/api/payments/phonepe/status/${rest2Txn}`, {
+      customerToken: token5,
+    });
+    assert.equal(crossRestCustStatus.status, 403);
+
+    const crossRestStaffStatus = await api<{ error: string }>(`/api/payments/phonepe/status/${rest2Txn}`, {
+      staffToken: waiterToken,
+    });
+    assert.equal(crossRestStaffStatus.status, 403);
+
+    // 5. Authenticated customer initiation on own bill succeeds & PhonePe status ownership passes (returns 503 missing PhonePe creds rather than 401/403)
+    const ownInit5 = await api<{ status: string; upiUri: string }>('/api/payments/online/initiate', {
+      method: 'POST',
+      customerToken: token5,
+      body: JSON.stringify({
+        billId: bill5Id,
+        method: 'UPI',
+        idempotencyKey: 'own-init-t5-001',
+      }),
+    });
+    assert.equal(ownInit5.status, 200);
+    assert.equal(ownInit5.data.status, 'PENDING');
+
+    const ownStatus5 = await api<{ code: string }>(`/api/payments/phonepe/status/${txn5}`, {
+      customerToken: token5,
+    });
+    assert.equal(ownStatus5.status, 503);
+    assert.equal(ownStatus5.data.code, 'CREDENTIALS_MISSING');
+
+    const unknownStatus = await api<{ error: string }>('/api/payments/phonepe/status/RES_NONEXISTENT_999', {
+      customerToken: token5,
+    });
+    assert.equal(unknownStatus.status, 404);
+
+    // Ensure no unauthorized payment rows were created on bill6 or rest2Bill
+    const rest2PaymentCount = db
+      .prepare('SELECT COUNT(*) AS cnt FROM payments WHERE bill_id = ?')
+      .get(rest2BillId) as { cnt: number };
+    assert.equal(rest2PaymentCount.cnt, 1);
+
+    // 6. Cash payment functionality still works for Table 5 (and Waiter 1 cannot settle Restaurant 2 bill)
+    const crossRestCash = await api<{ error: string }>('/api/payments/cash', {
+      method: 'POST',
+      staffToken: waiterToken,
+      body: JSON.stringify({
+        billId: rest2BillId,
+        receivedAmountCents: 52500,
+        idempotencyKey: 'cross-rest-cash-001',
+      }),
+    });
+    assert.equal(crossRestCash.status, 404);
+
+    const validCash5 = await api<{ billStatus: string }>('/api/payments/cash', {
+      method: 'POST',
+      staffToken: waiterToken,
+      body: JSON.stringify({
+        billId: bill5Id,
+        receivedAmountCents: sess5.data.bill.total_cents,
+        idempotencyKey: 'sec-cash-t5-001',
+      }),
+    });
+    assert.equal(validCash5.status, 201);
+    assert.equal(validCash5.data.billStatus, 'PAID');
+
+    // Even after cash payment closes session 5, owner customer token can check their own PhonePe status (allowClosed: true) while non-owner still gets 403
+    const postCloseOwnerStatus = await api<{ code: string }>(`/api/payments/phonepe/status/${txn5}`, {
+      customerToken: token5,
+    });
+    assert.equal(postCloseOwnerStatus.status, 503);
+  } finally {
+    env.upiVpa = prevUpi;
+  }
+
+  // 7. Production cryptographic secret validation (unit + real compiled server startup)
+  const strongSecret = 'prod-super-strong-unique-secret-value-alpha-01';
+  const strongQrSecret = 'prod-super-strong-unique-qr-hmac-secret-beta-02';
+  const strongCustSecret = 'prod-super-strong-unique-cust-sess-secret-gamma-03';
+
+  assert.throws(
+    () =>
+      validateProductionSecrets({
+        NODE_ENV: 'production',
+        QR_HMAC_SECRET: strongQrSecret,
+        CUSTOMER_SESSION_SECRET: strongCustSecret,
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message.includes('JWT_SECRET') &&
+      !err.message.includes(strongQrSecret) &&
+      !err.message.includes(strongCustSecret)
+  );
+
+  assert.throws(
+    () =>
+      validateProductionSecrets({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'res-dev-jwt-secret-change-in-production',
+        QR_HMAC_SECRET: strongQrSecret,
+        CUSTOMER_SESSION_SECRET: strongCustSecret,
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message.includes('JWT_SECRET') &&
+      !err.message.includes('res-dev-jwt-secret-change-in-production')
+  );
+
+  assert.doesNotThrow(() =>
+    validateProductionSecrets({
+      NODE_ENV: 'production',
+      JWT_SECRET: strongSecret,
+      QR_HMAC_SECRET: strongQrSecret,
+      CUSTOMER_SESSION_SECRET: strongCustSecret,
+    })
+  );
+
+  // Build check & real child-process startup tests using dist/index.js
+  const distEntry = path.resolve(process.cwd(), 'dist/index.js');
+  assert.ok(fs.existsSync(distEntry), 'dist/index.js must be built before running acceptance tests');
+
+  const missingSecretsProc = spawnSync(process.execPath, [distEntry], {
+    env: {
+      PATH: process.env.PATH,
+      NODE_ENV: 'production',
+      DB_PATH: TEST_DB,
+    },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.notEqual(missingSecretsProc.status, 0);
+  assert.match(missingSecretsProc.stderr, /JWT_SECRET/);
+  assert.match(missingSecretsProc.stderr, /QR_HMAC_SECRET/);
+  assert.match(missingSecretsProc.stderr, /CUSTOMER_SESSION_SECRET/);
+
+  const fallbackSecretProc = spawnSync(process.execPath, [distEntry], {
+    env: {
+      PATH: process.env.PATH,
+      NODE_ENV: 'production',
+      JWT_SECRET: 'res-dev-jwt-secret-change-in-production',
+      QR_HMAC_SECRET: strongQrSecret,
+      CUSTOMER_SESSION_SECRET: strongCustSecret,
+      DB_PATH: TEST_DB,
+    },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.notEqual(fallbackSecretProc.status, 0);
+  assert.match(fallbackSecretProc.stderr, /JWT_SECRET/);
+  assert.ok(!fallbackSecretProc.stderr.includes('res-dev-jwt-secret-change-in-production'));
+  assert.ok(!fallbackSecretProc.stderr.includes(strongQrSecret));
+
+  // Find a free port and boot real production server with valid secrets
+  const probeServer = http.createServer();
+  const freePort = await new Promise<number>((resolve) => {
+    probeServer.listen(0, '127.0.0.1', () => {
+      const addr = probeServer.address() as { port: number };
+      probeServer.close(() => resolve(addr.port));
+    });
+  });
+
+  const prodBootDb = path.resolve(process.cwd(), './data/test-prod-boot.db');
+  for (const suffix of ['', '-wal', '-shm']) {
+    const f = `${prodBootDb}${suffix}`;
+    if (fs.existsSync(f)) fs.unlinkSync(f);
+  }
+
+  const validProc = spawn(process.execPath, [distEntry], {
+    env: {
+      PATH: process.env.PATH,
+      NODE_ENV: 'production',
+      PORT: String(freePort),
+      CLIENT_ORIGIN: 'https://example-frontend.vercel.app',
+      DB_PATH: prodBootDb,
+      JWT_SECRET: strongSecret,
+      QR_HMAC_SECRET: strongQrSecret,
+      CUSTOMER_SESSION_SECRET: strongCustSecret,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdoutLog = '';
+  let stderrLog = '';
+  validProc.stdout.on('data', (chunk: Buffer) => {
+    stdoutLog += chunk.toString('utf8');
+  });
+  validProc.stderr.on('data', (chunk: Buffer) => {
+    stderrLog += chunk.toString('utf8');
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const timer = setInterval(() => {
+        if (stdoutLog.includes('RES Server listening')) {
+          clearInterval(timer);
+          resolve();
+        } else if (validProc.exitCode !== null) {
+          clearInterval(timer);
+          reject(new Error(`Production server exited unexpectedly (${validProc.exitCode}): ${stderrLog}`));
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          reject(new Error(`Timed out waiting for production server startup. stderr=${stderrLog}`));
+        }
+      }, 50);
+    });
+
+    const healthRes = await fetch(`http://127.0.0.1:${freePort}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthText = await healthRes.text();
+    assert.ok(!healthText.includes(strongSecret));
+    assert.ok(!healthText.includes(strongQrSecret));
+    assert.ok(!healthText.includes(strongCustSecret));
+    assert.ok(!stdoutLog.includes(strongSecret));
+    assert.ok(!stderrLog.includes(strongSecret));
+  } finally {
+    validProc.kill();
+    await new Promise<void>((resolve) => validProc.once('exit', () => resolve()));
+    for (const suffix of ['', '-wal', '-shm']) {
+      const f = `${prodBootDb}${suffix}`;
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    }
+  }
+});
+
+test('Phase 2 Security Hardening: Pending Takeover, Token Rotation, Socket Auth & Table Session Lifecycle', async () => {
+  const managerLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'manager@res.local', password: 'Password123!' }),
+  });
+  const managerToken = managerLogin.data.token;
+
+  const waiterLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'waiter@res.local', password: 'Password123!' }),
+  });
+  const waiterToken = waiterLogin.data.token;
+
+  const qrRes = await api<{ tables: Array<{ table_id: number; table_number: string; qrPayload: string }> }>(
+    '/api/manager/qr-codes',
+    { staffToken: managerToken }
+  );
+  const table7 = qrRes.data.tables.find((t) => t.table_number === 'T7')!;
+  const table8 = qrRes.data.tables.find((t) => t.table_number === 'T8')!;
+  assert.ok(table7 && table8);
+
+  const db = getDb();
+
+  // 1 & 2. Concurrent QR scans & pending session takeover prevention on Table 7
+  const [concA, concB] = await Promise.all([
+    api<{ sessionId?: number; token?: string; error?: string }>('/api/customer/qr/verify', {
+      method: 'POST',
+      body: JSON.stringify({ qrPayload: table7.qrPayload }),
+    }),
+    api<{ sessionId?: number; token?: string; error?: string }>('/api/customer/qr/verify', {
+      method: 'POST',
+      body: JSON.stringify({ qrPayload: table7.qrPayload }),
+    }),
+  ]);
+  const statuses = [concA.status, concB.status].sort();
+  assert.deepEqual(statuses, [200, 409]);
+
+  const ownerScan = concA.status === 200 ? concA : concB;
+  const preOtpToken = ownerScan.data.token!;
+  const session7Id = ownerScan.data.sessionId!;
+
+  // Original owner re-scanning with their valid token succeeds idempotently without changing session_token_hash
+  const hashBeforeRescan = (
+    db.prepare('SELECT session_token_hash FROM customer_sessions WHERE id = ?').get(session7Id) as {
+      session_token_hash: string;
+    }
+  ).session_token_hash;
+  const ownerRescan = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    customerToken: preOtpToken,
+    body: JSON.stringify({ qrPayload: table7.qrPayload }),
+  });
+  assert.equal(ownerRescan.status, 200);
+  assert.equal(ownerRescan.data.sessionId, session7Id);
+  const hashAfterRescan = (
+    db.prepare('SELECT session_token_hash FROM customer_sessions WHERE id = ?').get(session7Id) as {
+      session_token_hash: string;
+    }
+  ).session_token_hash;
+  assert.equal(hashAfterRescan, hashBeforeRescan);
+
+  // Connect pre-OTP Socket.IO for session 7
+  const preOtpSocket = ioClient(baseUrl, { auth: { customerToken: preOtpToken }, reconnection: false });
+  await waitForSocketEvent(preOtpSocket, 'connect');
+
+  // Unauthenticated scanner cannot hijack PENDING_VERIFICATION or OTP_SENT session
+  const hijackPending = await api<{ error: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table7.qrPayload }),
+  });
+  assert.equal(hijackPending.status, 409);
+
+  const otp7Issue = await api<{ otp: string }>(`/api/waiter/sessions/${session7Id}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  assert.equal(otp7Issue.status, 200);
+
+  const hijackOtpSent = await api<{ error: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table7.qrPayload }),
+  });
+  assert.equal(hijackOtpSent.status, 409);
+
+  // Verify pre-OTP hash was NOT overwritten and pre-OTP token cannot access menu
+  assert.equal(
+    (
+      db.prepare('SELECT session_token_hash FROM customer_sessions WHERE id = ?').get(session7Id) as {
+        session_token_hash: string;
+      }
+    ).session_token_hash,
+    hashBeforeRescan
+  );
+  assert.equal((await api('/api/customer/menu', { customerToken: preOtpToken })).status, 403);
+
+  // 3. Invalid OTP does NOT rotate token or invalidate owner's session token
+  const wrongOtpAttempt = await api<{ error: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: preOtpToken,
+    body: JSON.stringify({ otp: otp7Issue.data.otp === '123456' ? '654321' : '123456' }),
+  });
+  assert.equal(wrongOtpAttempt.status, 400);
+  assert.equal(
+    (
+      db.prepare('SELECT session_token_hash FROM customer_sessions WHERE id = ?').get(session7Id) as {
+        session_token_hash: string;
+      }
+    ).session_token_hash,
+    hashBeforeRescan
+  );
+
+  // 4 & 5. Valid OTP rotates token atomically, invalidates old pre-OTP token & kicks pre-OTP socket
+  const preSocketDisconnected = waitForSocketEvent(preOtpSocket, 'disconnect');
+  const rawVerifyResp = await fetch(`${baseUrl}/api/customer/verify-otp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-customer-session': preOtpToken,
+    },
+    body: JSON.stringify({ otp: otp7Issue.data.otp }),
+  });
+  assert.equal(rawVerifyResp.status, 200);
+  const setCookieHeader = rawVerifyResp.headers.get('set-cookie') ?? '';
+  assert.match(setCookieHeader, /res_customer_token=/);
+  assert.match(setCookieHeader, /HttpOnly/i);
+  const verifiedBody = (await rawVerifyResp.json()) as { verified: boolean; token: string };
+  assert.equal(verifiedBody.verified, true);
+  assert.ok(verifiedBody.token && verifiedBody.token !== preOtpToken);
+  await preSocketDisconnected;
+
+  const verifiedToken7 = verifiedBody.token;
+  assert.equal(
+    (
+      db.prepare('SELECT session_token_hash FROM customer_sessions WHERE id = ?').get(session7Id) as {
+        session_token_hash: string;
+      }
+    ).session_token_hash,
+    sha256Hex(verifiedToken7)
+  );
+
+  // Old pre-OTP token rejected across REST endpoints and Socket.IO
+  assert.equal((await api('/api/customer/menu', { customerToken: preOtpToken })).status, 401);
+  assert.equal((await api('/api/customer/session', { customerToken: preOtpToken })).status, 401);
+  assert.equal(
+    (
+      await api('/api/customer/orders', {
+        method: 'POST',
+        customerToken: preOtpToken,
+        body: JSON.stringify({ idempotencyKey: 'old-tok-order-001', items: [{ foodItemId: 1, quantity: 1 }] }),
+      })
+    ).status,
+    401
+  );
+
+  // 6. Socket access using revoked pre-OTP token is rejected; rotated token connects cleanly
+  const badPreSocket = ioClient(baseUrl, { auth: { customerToken: preOtpToken }, reconnection: false });
+  await waitForSocketEvent(badPreSocket, 'connect_error');
+  badPreSocket.close();
+
+  const activeSocket7 = ioClient(baseUrl, { auth: { customerToken: verifiedToken7 }, reconnection: false });
+  await waitForSocketEvent(activeSocket7, 'connect');
+
+  // Verify room subscription tampering is blocked (cannot join another table's session without valid active token, or cross-session join)
+  const scan8Init = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table8.qrPayload }),
+  });
+  const joinCrossRes = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    activeSocket7.emit('join:customer-session', scan8Init.data.token, (res: { ok: boolean; error?: string }) => {
+      resolve(res);
+    });
+  });
+  assert.equal(joinCrossRes.ok, false);
+
+  // 8. Table reset to AVAILABLE closes & revokes Table 7's verified session and kicks socket
+  const sock7ResetDisconnect = waitForSocketEvent(activeSocket7, 'disconnect');
+  const resetTable7 = await api<{ ok: boolean }>(`/api/waiter/tables/${table7.table_id}/status`, {
+    method: 'PATCH',
+    staffToken: waiterToken,
+    body: JSON.stringify({ status: 'AVAILABLE' }),
+  });
+  assert.equal(resetTable7.status, 200);
+  await sock7ResetDisconnect;
+
+  assert.equal((await api('/api/customer/menu', { customerToken: verifiedToken7 })).status, 401);
+  assert.equal((await api('/api/customer/session', { customerToken: verifiedToken7 })).status, 401);
+  assert.equal(
+    (
+      await api(`/api/waiter/sessions/${session7Id}/verify`, {
+        method: 'POST',
+        staffToken: waiterToken,
+        body: JSON.stringify({ action: 'ACCEPT' }),
+      })
+    ).status,
+    409
+  );
+
+  // 7. Closed session socket connection rejected
+  const closedSocket7 = ioClient(baseUrl, { auth: { customerToken: verifiedToken7 }, reconnection: false });
+  await waitForSocketEvent(closedSocket7, 'connect_error');
+  closedSocket7.close();
+
+  // Table 7 can now be scanned freshly after reset
+  const freshScan7 = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table7.qrPayload }),
+  });
+  assert.equal(freshScan7.status, 200);
+  assert.notEqual(freshScan7.data.sessionId, session7Id);
+
+  // 9. QR rotation on Table 7 revokes the session associated with the old QR
+  const oldQrSock7 = ioClient(baseUrl, { auth: { customerToken: freshScan7.data.token }, reconnection: false });
+  await waitForSocketEvent(oldQrSock7, 'connect');
+  const oldQrDisconnect = waitForSocketEvent(oldQrSock7, 'disconnect');
+
+  const rotateRes = await api<{ qrPayload: string }>(`/api/manager/qr-codes/${table7.table_id}/rotate`, {
+    method: 'POST',
+    staffToken: managerToken,
+  });
+  assert.equal(rotateRes.status, 200);
+  await oldQrDisconnect;
+
+  assert.equal((await api('/api/customer/session', { customerToken: freshScan7.data.token })).status, 401);
+  // Old QR payload is rejected and new rotated QR works
+  const oldQrAttempt = await api('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: table7.qrPayload }),
+  });
+  assert.equal(oldQrAttempt.status, 404);
+  const newQrScan = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: rotateRes.data.qrPayload }),
+  });
+  assert.equal(newQrScan.status, 200);
+
+  // 10. Customer logout & REJECTED session lockouts (Table 8)
+  const otp8Issue = await api<{ otp: string }>(`/api/waiter/sessions/${scan8Init.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  const verify8Res = await api<{ token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: scan8Init.data.token,
+    body: JSON.stringify({ otp: otp8Issue.data.otp }),
+  });
+  const verifiedToken8 = verify8Res.data.token;
+
+  const activeSocket8 = ioClient(baseUrl, { auth: { customerToken: verifiedToken8 }, reconnection: false });
+  await waitForSocketEvent(activeSocket8, 'connect');
+  const logoutDisconnect8 = waitForSocketEvent(activeSocket8, 'disconnect');
+
+  const logoutResp = await fetch(`${baseUrl}/api/customer/logout`, {
+    method: 'POST',
+    headers: { 'x-customer-session': verifiedToken8 },
+  });
+  assert.equal(logoutResp.status, 200);
+  const clearCookieHdr = logoutResp.headers.get('set-cookie') ?? '';
+  assert.match(clearCookieHdr, /res_customer_token=;/);
+  await logoutDisconnect8;
+
+  // Logged out token cannot access orders, bills, reviews, or session data, and cannot receive new OTP
+  assert.equal((await api('/api/customer/session', { customerToken: verifiedToken8 })).status, 401);
+  assert.equal((await api('/api/customer/menu', { customerToken: verifiedToken8 })).status, 401);
+  assert.equal(
+    (
+      await api('/api/customer/orders', {
+        method: 'POST',
+        customerToken: verifiedToken8,
+        body: JSON.stringify({ idempotencyKey: 'logout-ord-001', items: [{ foodItemId: 1, quantity: 1 }] }),
+      })
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await api('/api/customer/bill/request', {
+        method: 'POST',
+        customerToken: verifiedToken8,
+      })
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await api('/api/customer/reviews', {
+        method: 'POST',
+        customerToken: verifiedToken8,
+        body: JSON.stringify({ overallRating: 5 }),
+      })
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await api(`/api/waiter/sessions/${scan8Init.data.sessionId}/verify`, {
+        method: 'POST',
+        staffToken: waiterToken,
+        body: JSON.stringify({ action: 'ACCEPT' }),
+      })
+    ).status,
+    409
+  );
+
+  // Also test REJECTED session cannot be reactivated by waiter OTP issuance
+  const rejectRes = await api<{ ok: boolean }>(`/api/waiter/sessions/${newQrScan.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'REJECT' }),
+  });
+  assert.equal(rejectRes.status, 200);
+  const reactivateRejected = await api<{ error: string }>(`/api/waiter/sessions/${newQrScan.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  assert.equal(reactivateRejected.status, 409);
+  assert.equal((await api('/api/customer/session', { customerToken: newQrScan.data.token })).status, 401);
+});
+
+test('External Google Lens HTTPS QR URL Workflow, Multi-Table Isolation & Tamper Resistance', async () => {
+  const managerLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'manager@res.local', password: 'Password123!' }),
+  });
+  const managerToken = managerLogin.data.token;
+
+  const chefLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'chef@res.local', password: 'Password123!' }),
+  });
+  const chefToken = chefLogin.data.token;
+
+  const waiterLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'waiter@res.local', password: 'Password123!' }),
+  });
+  const waiterToken = waiterLogin.data.token;
+
+  // Reset T2 & T3 to AVAILABLE cleanly so external QR URL scan tests start from idle tables
+  const qrList = await api<{
+    tables: Array<{ table_id: number; table_number: string; qrPayload: string; qrDataUrl: string }>;
+  }>('/api/manager/qr-codes', { staffToken: managerToken });
+  assert.equal(qrList.status, 200);
+
+  const t2 = qrList.data.tables.find((t) => t.table_number === 'T2')!;
+  const t3 = qrList.data.tables.find((t) => t.table_number === 'T3')!;
+  assert.ok(t2 && t3);
+
+  // Verify Manager QR payloads are externally accessible HTTPS URLs for /customer with signed params
+  for (const tbl of [t2, t3]) {
+    assert.ok(tbl.qrPayload.startsWith('https://'), `QR must be an HTTPS URL, got: ${tbl.qrPayload}`);
+    const parsedUrl = new URL(tbl.qrPayload);
+    assert.equal(parsedUrl.pathname, '/customer');
+    assert.equal(Number(parsedUrl.searchParams.get('tableId')), tbl.table_id);
+    assert.ok(parsedUrl.searchParams.get('qrToken'));
+    assert.ok(parsedUrl.searchParams.get('signature'));
+    assert.ok(tbl.qrDataUrl.startsWith('data:image/png;base64,'));
+  }
+
+  await api(`/api/waiter/tables/${t2.table_id}/status`, {
+    method: 'PATCH',
+    staffToken: waiterToken,
+    body: JSON.stringify({ status: 'AVAILABLE' }),
+  });
+  await api(`/api/waiter/tables/${t3.table_id}/status`, {
+    method: 'PATCH',
+    staffToken: waiterToken,
+    body: JSON.stringify({ status: 'AVAILABLE' }),
+  });
+
+  // TEST CASE 4: Tampered QR URL (e.g. changing tableId=2 to tableId=3 or invalid signature/token) MUST be rejected
+  const tamperedUrl = new URL(t2.qrPayload);
+  tamperedUrl.searchParams.set('tableId', String(t3.table_id));
+  const tamperedScan = await api<{ error: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: tamperedUrl.toString() }),
+  });
+  assert.equal(tamperedScan.status, 400);
+  assert.match(tamperedScan.data.error, /signature/i);
+
+  const tamperedSigUrl = new URL(t2.qrPayload);
+  tamperedSigUrl.searchParams.set('signature', '0'.repeat(64));
+  const badSigScan = await api<{ error: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: tamperedSigUrl.toString() }),
+  });
+  assert.equal(badSigScan.status, 400);
+
+  // TEST CASE 1: Customer scans Table T2 via Google Lens URL -> opens T2 session ready for confirmation popup
+  const scanT2 = await api<{
+    sessionId: number;
+    status: string;
+    token: string;
+    restaurant: { name: string };
+    table: { id: number; tableNumber: string };
+  }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: t2.qrPayload }),
+  });
+  assert.equal(scanT2.status, 200);
+  assert.equal(scanT2.data.status, 'PENDING_VERIFICATION');
+  assert.equal(scanT2.data.table.tableNumber, 'T2');
+  assert.ok(scanT2.data.restaurant.name.length > 0);
+  let t2Token = scanT2.data.token;
+
+  // Menu MUST remain locked before OTP verification
+  assert.equal((await api('/api/customer/menu', { customerToken: t2Token })).status, 403);
+
+  // TEST CASE 2: Click "Yes, Ready!" -> Waiter notified -> Waiter issues OTP -> Wrong/Expired rejected -> Correct OTP unlocks menu
+  const waiterSocket = ioClient(baseUrl, { auth: { staffToken: waiterToken } });
+  await waitForSocketEvent(waiterSocket, 'connect');
+  const waiterReqEvt = waitForSocketEvent(waiterSocket, 'session:verification_requested');
+
+  const reqVerifT2 = await api<{ status: string }>('/api/customer/request-verification', {
+    method: 'POST',
+    customerToken: t2Token,
+  });
+  assert.equal(reqVerifT2.status, 200);
+  await waiterReqEvt;
+
+  const issueT2 = await api<{ otp: string }>(`/api/waiter/sessions/${scanT2.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  assert.equal(issueT2.status, 200);
+
+  // TEST CASE 5: Incorrect OTP rejected and menu remains locked
+  const wrongT2 = await api<{ error: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: t2Token,
+    body: JSON.stringify({ otp: issueT2.data.otp === '123456' ? '654321' : '123456' }),
+  });
+  assert.equal(wrongT2.status, 400);
+  assert.equal((await api('/api/customer/menu', { customerToken: t2Token })).status, 403);
+
+  // Correct OTP unlocks menu & rotates token
+  const okT2 = await api<{ verified: boolean; token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: t2Token,
+    body: JSON.stringify({ otp: issueT2.data.otp }),
+  });
+  assert.equal(okT2.status, 200);
+  assert.equal(okT2.data.verified, true);
+  t2Token = okT2.data.token;
+
+  const menuT2 = await api<{ items: Array<{ id: number; is_available: number }> }>('/api/customer/menu', {
+    customerToken: t2Token,
+  });
+  assert.equal(menuT2.status, 200);
+  const availDish = menuT2.data.items.find((i) => i.is_available === 1)!;
+
+  // TEST CASE 3: Separate Table T3 QR URL identifies T3 instead of T2 and places order for T3
+  const scanT3 = await api<{
+    sessionId: number;
+    table: { id: number; tableNumber: string };
+    token: string;
+  }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: t3.qrPayload }),
+  });
+  assert.equal(scanT3.status, 200);
+  assert.equal(scanT3.data.table.tableNumber, 'T3');
+  assert.notEqual(scanT3.data.sessionId, scanT2.data.sessionId);
+
+  let t3Token = scanT3.data.token;
+  await api('/api/customer/request-verification', { method: 'POST', customerToken: t3Token });
+  const issueT3 = await api<{ otp: string }>(`/api/waiter/sessions/${scanT3.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  const okT3 = await api<{ token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: t3Token,
+    body: JSON.stringify({ otp: issueT3.data.otp }),
+  });
+  t3Token = okT3.data.token;
+
+  const orderT3 = await api<{ order: { id: number; tableNumber: string } }>('/api/customer/orders', {
+    method: 'POST',
+    customerToken: t3Token,
+    body: JSON.stringify({
+      idempotencyKey: 'lens-t3-order-001',
+      items: [{ foodItemId: availDish.id, quantity: 1 }],
+    }),
+  });
+  assert.equal(orderT3.status, 201);
+  assert.equal(orderT3.data.order.tableNumber, 'T3');
+
+  // TEST CASE 6: Confirm Chef, Waiter, and Manager dashboards see T3's order correctly
+  const chefRes = await api<{ orders: Array<{ id: number; table_number: string }> }>('/api/chef/orders', {
+    staffToken: chefToken,
+  });
+  assert.equal(chefRes.status, 200);
+  assert.equal(chefRes.data.orders.find((o) => o.id === orderT3.data.order.id)?.table_number, 'T3');
+
+  const waiterDash = await api<{ recentOrders: Array<{ id: number; table_number: string }> }>(
+    '/api/waiter/dashboard',
+    { staffToken: waiterToken }
+  );
+  assert.equal(waiterDash.status, 200);
+  assert.equal(waiterDash.data.recentOrders.find((o) => o.id === orderT3.data.order.id)?.table_number, 'T3');
+
+  const mgrOverview = await api<{ kpis: { total_orders: number } }>('/api/manager/overview', {
+    staffToken: managerToken,
+  });
+  assert.equal(mgrOverview.status, 200);
+  assert.ok(mgrOverview.data.kpis.total_orders > 0);
+
+  waiterSocket.disconnect();
 });
 

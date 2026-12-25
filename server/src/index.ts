@@ -3,7 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
-import { env, getExternalIntegrationsStatus } from './config/env.js';
+import { env, getExternalIntegrationsStatus, validateProductionSecrets } from './config/env.js';
 import { seedDatabase } from './db/seed.js';
 import { initSocketServer } from './realtime/socket.js';
 import { authRouter } from './routes/auth.js';
@@ -14,6 +14,7 @@ import { managerRouter } from './routes/manager.js';
 import { paymentsRouter } from './routes/payments.js';
 
 export function createApp() {
+  validateProductionSecrets(process.env);
   seedDatabase();
 
   const app = express();

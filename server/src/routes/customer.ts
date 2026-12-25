@@ -6,10 +6,41 @@ import { env, getExternalIntegrationsStatus } from '../config/env.js';
 import {
   sha256Hex,
   signCustomerSessionJwt,
+  verifyCustomerSessionJwt,
   verifyQrSignature,
 } from '../services/crypto.js';
 import { AuthenticatedRequest, requireCustomerSession } from '../middleware/auth.js';
-import { emitRealtimeEvent, notifyAndEmit } from '../realtime/socket.js';
+import {
+  disconnectCustomerSessionSockets,
+  emitRealtimeEvent,
+  notifyAndEmit,
+} from '../realtime/socket.js';
+
+function customerCookieOptions() {
+  const isProd = env.nodeEnv === 'production';
+  return {
+    httpOnly: true,
+    sameSite: (isProd ? 'none' : 'lax') as 'none' | 'lax',
+    secure: isProd,
+    path: '/',
+  };
+}
+
+function extractPresentedCustomerToken(req: AuthenticatedRequest): string | null {
+  const customHeader = req.headers['x-customer-session'];
+  if (typeof customHeader === 'string' && customHeader.trim().length > 0) {
+    return customHeader.trim();
+  }
+  const altHeader = req.headers['x-customer-authorization'];
+  if (typeof altHeader === 'string' && altHeader.startsWith('Bearer ')) {
+    return altHeader.slice(7).trim();
+  }
+  const cookieVal = req.cookies?.res_customer_token;
+  if (typeof cookieVal === 'string' && cookieVal.length > 0) {
+    return cookieVal;
+  }
+  return null;
+}
 
 export const customerRouter = Router();
 
@@ -54,9 +85,16 @@ function parseQrInput(raw: string): {
     }
     const restaurantId = Number(url.searchParams.get('restaurantId'));
     const tableId = Number(url.searchParams.get('tableId'));
-    const qrToken = url.searchParams.get('qrToken') ?? '';
-    const signature = url.searchParams.get('signature') ?? '';
-    if (restaurantId && tableId && qrToken && signature) {
+    const qrToken = (url.searchParams.get('qrToken') ?? '').trim();
+    const signature = (url.searchParams.get('signature') ?? '').trim();
+    if (
+      Number.isInteger(restaurantId) &&
+      restaurantId > 0 &&
+      Number.isInteger(tableId) &&
+      tableId > 0 &&
+      qrToken &&
+      signature
+    ) {
       return { restaurantId, tableId, qrToken, signature };
     }
   } catch {
@@ -116,42 +154,80 @@ customerRouter.post('/qr/verify', (req, res) => {
     return;
   }
 
-  // Create a new pending session (or reuse an existing unclosed pending/otp_sent session if none verified yet)
+  const presentedToken = extractPresentedCustomerToken(req as AuthenticatedRequest);
+  let presentedPayload: ReturnType<typeof verifyCustomerSessionJwt> | null = null;
+  if (presentedToken) {
+    try {
+      presentedPayload = verifyCustomerSessionJwt(presentedToken);
+    } catch {
+      presentedPayload = null;
+    }
+  }
+
+  // Transactionally create a new pending session unless the caller already holds the valid active session token for this table.
+  // Never allow an unauthenticated or concurrent scan to hijack or overwrite another customer's active session.
   const result = runInTransaction((tx) => {
     const existingOpen = tx
       .prepare(
-        `SELECT id, status FROM customer_sessions
-         WHERE restaurant_id = ? AND table_id = ? AND status IN ('PENDING_VERIFICATION', 'OTP_SENT')
+        `SELECT id, status, qr_code_id, session_token_hash
+         FROM customer_sessions
+         WHERE restaurant_id = ? AND table_id = ?
+           AND status IN ('PENDING_VERIFICATION', 'OTP_SENT', 'VERIFIED', 'BILL_REQUESTED')
          ORDER BY id DESC LIMIT 1`
       )
-      .get(qrRow.restaurant_id, qrRow.table_id) as { id: number; status: string } | undefined;
+      .get(qrRow.restaurant_id, qrRow.table_id) as
+      | {
+          id: number;
+          status: string;
+          qr_code_id: number;
+          session_token_hash: string | null;
+        }
+      | undefined;
 
-    let sessionId: number;
-    let status: string;
     if (existingOpen) {
-      sessionId = existingOpen.id;
-      status = existingOpen.status;
-    } else {
-      const ins = tx
-        .prepare(
-          `INSERT INTO customer_sessions (restaurant_id, table_id, qr_code_id, guest_name, status)
-           VALUES (?, ?, ?, ?, 'PENDING_VERIFICATION')`
-        )
-        .run(
-          qrRow.restaurant_id,
-          qrRow.table_id,
-          qrRow.qr_code_id,
-          parsed.data.guestName ?? `Table ${qrRow.table_number} Guest`
-        );
-      sessionId = Number(ins.lastInsertRowid);
-      status = 'PENDING_VERIFICATION';
+      const callerOwnsSession =
+        Boolean(presentedToken) &&
+        presentedPayload !== null &&
+        presentedPayload.sessionId === existingOpen.id &&
+        presentedPayload.restaurantId === qrRow.restaurant_id &&
+        presentedPayload.tableId === qrRow.table_id &&
+        existingOpen.qr_code_id === qrRow.qr_code_id &&
+        Boolean(existingOpen.session_token_hash) &&
+        existingOpen.session_token_hash === sha256Hex(presentedToken!);
+
+      if (callerOwnsSession) {
+        return {
+          conflict: false as const,
+          sessionId: existingOpen.id,
+          status: existingOpen.status,
+          token: presentedToken!,
+        };
+      }
+
+      return {
+        conflict: true as const,
+        status: existingOpen.status,
+      };
     }
 
+    const ins = tx
+      .prepare(
+        `INSERT INTO customer_sessions (restaurant_id, table_id, qr_code_id, guest_name, status)
+         VALUES (?, ?, ?, ?, 'PENDING_VERIFICATION')`
+      )
+      .run(
+        qrRow.restaurant_id,
+        qrRow.table_id,
+        qrRow.qr_code_id,
+        parsed.data.guestName ?? `Table ${qrRow.table_number} Guest`
+      );
+    const sessionId = Number(ins.lastInsertRowid);
     const token = signCustomerSessionJwt({
       sessionId,
       restaurantId: qrRow.restaurant_id,
       tableId: qrRow.table_id,
       role: 'CUSTOMER',
+      phase: 'PENDING',
     });
 
     tx.prepare('UPDATE customer_sessions SET session_token_hash = ? WHERE id = ?').run(
@@ -159,15 +235,19 @@ customerRouter.post('/qr/verify', (req, res) => {
       sessionId
     );
 
-    return { sessionId, status, token };
+    return { conflict: false as const, sessionId, status: 'PENDING_VERIFICATION', token };
   }, db);
 
+  if (result.conflict) {
+    res.status(409).json({
+      error: `Table ${qrRow.table_number} already has an active session in progress. Ask your waiter to reset or settle the current table session before scanning.`,
+    });
+    return;
+  }
+
   res.cookie('res_customer_token', result.token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: env.nodeEnv === 'production',
+    ...customerCookieOptions(),
     maxAge: 8 * 60 * 60 * 1000,
-    path: '/',
   });
 
   res.json({
@@ -266,14 +346,33 @@ customerRouter.post(
     const db = getDb();
 
     const outcome = runInTransaction((tx) => {
+      const sessionRow = tx
+        .prepare('SELECT id, status FROM customer_sessions WHERE id = ? AND restaurant_id = ? AND table_id = ?')
+        .get(sess.sessionId, sess.restaurantId, sess.tableId) as
+        | { id: number; status: string }
+        | undefined;
+
+      if (!sessionRow) {
+        return { ok: false as const, code: 404, error: 'Table session not found.' };
+      }
+      if (sessionRow.status === 'CLOSED' || sessionRow.status === 'REJECTED') {
+        return { ok: false as const, code: 403, error: `Session is ${sessionRow.status.toLowerCase()} and cannot verify an OTP.` };
+      }
+      if (sessionRow.status === 'VERIFIED' || sessionRow.status === 'BILL_REQUESTED') {
+        return { ok: false as const, code: 409, error: 'Session is already verified.' };
+      }
+      if (sessionRow.status !== 'OTP_SENT') {
+        return { ok: false as const, code: 400, error: 'No OTP has been issued yet. Ask the waiter to verify your table.' };
+      }
+
       const otpRow = tx
         .prepare(
           `SELECT id, otp_hash, expires_at, attempts, max_attempts, verified_at
            FROM otp_verifications
-           WHERE session_id = ?
+           WHERE session_id = ? AND restaurant_id = ?
            ORDER BY id DESC LIMIT 1`
         )
-        .get(sess.sessionId) as
+        .get(sess.sessionId, sess.restaurantId) as
         | {
             id: number;
             otp_hash: string;
@@ -311,10 +410,20 @@ customerRouter.post(
         };
       }
 
+      // Rotate customer session token on successful OTP verification so pre-OTP token becomes invalid
+      const rotatedToken = signCustomerSessionJwt({
+        sessionId: sess.sessionId,
+        restaurantId: sess.restaurantId,
+        tableId: sess.tableId,
+        role: 'CUSTOMER',
+        phase: 'VERIFIED',
+      });
+      const rotatedTokenHash = sha256Hex(rotatedToken);
+
       tx.prepare("UPDATE otp_verifications SET verified_at = datetime('now') WHERE id = ?").run(otpRow.id);
       tx.prepare(
-        "UPDATE customer_sessions SET status = 'VERIFIED', verified_at = datetime('now') WHERE id = ?"
-      ).run(sess.sessionId);
+        "UPDATE customer_sessions SET status = 'VERIFIED', verified_at = datetime('now'), session_token_hash = ? WHERE id = ?"
+      ).run(rotatedTokenHash, sess.sessionId);
       tx.prepare("UPDATE tables SET status = 'OCCUPIED', updated_at = datetime('now') WHERE id = ?").run(
         sess.tableId
       );
@@ -325,7 +434,7 @@ customerRouter.post(
          VALUES (?, ?, ?, 'OPEN')`
       ).run(sess.restaurantId, sess.sessionId, sess.tableId);
 
-      return { ok: true as const };
+      return { ok: true as const, rotatedToken, rotatedTokenHash };
     }, db);
 
     if (!outcome.ok) {
@@ -333,14 +442,56 @@ customerRouter.post(
       return;
     }
 
+    disconnectCustomerSessionSockets(sess.sessionId, 'token_rotated', outcome.rotatedTokenHash);
+
+    res.cookie('res_customer_token', outcome.rotatedToken, {
+      ...customerCookieOptions(),
+      maxAge: 8 * 60 * 60 * 1000,
+    });
+
     emitRealtimeEvent(
       sess.restaurantId,
-      { roles: ['WAITER', 'MANAGER'], sessionId: sess.sessionId },
+      { roles: ['WAITER', 'MANAGER'] },
       'session:verified',
       { sessionId: sess.sessionId, tableId: sess.tableId, status: 'VERIFIED' }
     );
 
-    res.json({ verified: true, status: 'VERIFIED' });
+    res.json({ verified: true, status: 'VERIFIED', token: outcome.rotatedToken });
+  }
+);
+
+customerRouter.post(
+  '/logout',
+  requireCustomerSession({ allowPending: true, allowClosed: true }),
+  (req: AuthenticatedRequest, res) => {
+    const sess = req.customerSession!;
+    const db = getDb();
+
+    runInTransaction((tx) => {
+      tx.prepare(
+        `UPDATE customer_sessions
+         SET status = CASE WHEN status = 'REJECTED' THEN 'REJECTED' ELSE 'CLOSED' END,
+             session_token_hash = NULL,
+             closed_at = COALESCE(closed_at, datetime('now'))
+         WHERE id = ? AND restaurant_id = ?`
+      ).run(sess.sessionId, sess.restaurantId);
+
+      tx.prepare(
+        `UPDATE otp_verifications SET attempts = max_attempts
+         WHERE session_id = ? AND verified_at IS NULL`
+      ).run(sess.sessionId);
+    }, db);
+
+    disconnectCustomerSessionSockets(sess.sessionId, 'customer_logout');
+    emitRealtimeEvent(
+      sess.restaurantId,
+      { roles: ['WAITER', 'MANAGER'] },
+      'waiter:queue_updated',
+      { sessionId: sess.sessionId, tableId: sess.tableId, status: 'CLOSED' }
+    );
+
+    res.clearCookie('res_customer_token', customerCookieOptions());
+    res.json({ ok: true, status: 'CLOSED' });
   }
 );
 

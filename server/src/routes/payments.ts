@@ -3,8 +3,12 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getDb, runInTransaction } from '../db/connection.js';
 import { env, getExternalIntegrationsStatus } from '../config/env.js';
-import { AuthenticatedRequest, requireStaffAuth } from '../middleware/auth.js';
-import { emitRealtimeEvent, notifyAndEmit } from '../realtime/socket.js';
+import { AuthenticatedRequest, requireCustomerOrStaffAuth, requireStaffAuth } from '../middleware/auth.js';
+import {
+  emitRealtimeEvent,
+  notifyAndEmit,
+  scheduleDisconnectCustomerSessionSockets,
+} from '../realtime/socket.js';
 
 export const paymentsRouter = Router();
 
@@ -143,6 +147,8 @@ paymentsRouter.post(
       }
     );
 
+    scheduleDisconnectCustomerSessionSockets(outcome.sessionId, 'payment_settled', 100);
+
     res.status(201).json({ payment: outcome.payment, billStatus: 'PAID' });
   }
 );
@@ -153,37 +159,66 @@ const onlineInitSchema = z.object({
   idempotencyKey: z.string().min(8).max(128),
 });
 
-// Online UPI / PhonePe initiation: NEVER fakes success when credentials are missing
-paymentsRouter.post('/online/initiate', async (req: AuthenticatedRequest, res) => {
-  const parsed = onlineInitSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid online payment request' });
-    return;
-  }
+// Online UPI / PhonePe initiation: requires active verified customer session (or Waiter/Manager) and bill ownership; NEVER fakes success when credentials are missing
+paymentsRouter.post(
+  '/online/initiate',
+  requireCustomerOrStaffAuth({ staffRoles: ['WAITER', 'MANAGER'] }),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = onlineInitSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid online payment request' });
+      return;
+    }
 
-  const integrations = getExternalIntegrationsStatus();
-  const db = getDb();
-  const bill = db
-    .prepare('SELECT id, restaurant_id, session_id, table_id, total_cents, status FROM bills WHERE id = ?')
-    .get(parsed.data.billId) as
-    | {
-        id: number;
-        restaurant_id: number;
-        session_id: number;
-        table_id: number;
-        total_cents: number;
-        status: string;
+    const db = getDb();
+    const bill = db
+      .prepare('SELECT id, restaurant_id, session_id, table_id, total_cents, status FROM bills WHERE id = ?')
+      .get(parsed.data.billId) as
+      | {
+          id: number;
+          restaurant_id: number;
+          session_id: number;
+          table_id: number;
+          total_cents: number;
+          status: string;
+        }
+      | undefined;
+
+    if (!bill) {
+      res.status(404).json({ error: 'Bill not found' });
+      return;
+    }
+
+    if (req.customerSession) {
+      if (
+        bill.restaurant_id !== req.customerSession.restaurantId ||
+        bill.session_id !== req.customerSession.sessionId ||
+        bill.table_id !== req.customerSession.tableId
+      ) {
+        res.status(403).json({ error: 'Forbidden: bill does not belong to your active table session.' });
+        return;
       }
-    | undefined;
+    } else if (req.staffUser) {
+      if (bill.restaurant_id !== req.staffUser.restaurantId) {
+        res.status(403).json({ error: 'Forbidden: bill belongs to another restaurant.' });
+        return;
+      }
+    }
 
-  if (!bill) {
-    res.status(404).json({ error: 'Bill not found' });
-    return;
-  }
-  if (bill.status === 'PAID') {
-    res.status(409).json({ error: 'Duplicate payment prevented: Bill is already PAID.' });
-    return;
-  }
+    const existingPay = db
+      .prepare('SELECT bill_id FROM payments WHERE idempotency_key = ?')
+      .get(parsed.data.idempotencyKey) as { bill_id: number } | undefined;
+    if (existingPay && existingPay.bill_id !== bill.id) {
+      res.status(409).json({ error: 'Idempotency key is already associated with another payment.' });
+      return;
+    }
+
+    if (bill.status === 'PAID') {
+      res.status(409).json({ error: 'Duplicate payment prevented: Bill is already PAID.' });
+      return;
+    }
+
+    const integrations = getExternalIntegrationsStatus();
 
   if (parsed.data.method === 'PHONEPE' && !integrations.phonePe.configured) {
     res.status(503).json({
@@ -296,13 +331,14 @@ paymentsRouter.post('/online/initiate', async (req: AuthenticatedRequest, res) =
      VALUES (?, ?, ?, 'UPI', ?, 'PENDING', ?)`
   ).run(bill.id, bill.restaurant_id, parsed.data.idempotencyKey, bill.total_cents, upiRef);
 
-  res.json({
-    status: 'PENDING',
-    providerRef: upiRef,
-    upiUri,
-    message: 'UPI payment initiated. Payment remains PENDING until verified by gateway callback or staff.',
-  });
-});
+      res.json({
+        status: 'PENDING',
+        providerRef: upiRef,
+        upiUri,
+        message: 'UPI payment initiated. Payment remains PENDING until verified by gateway callback or staff.',
+      });
+    }
+);
 
 paymentsRouter.post('/phonepe/callback', (req, res) => {
   const integrations = getExternalIntegrationsStatus();
@@ -430,51 +466,112 @@ paymentsRouter.post('/phonepe/callback', (req, res) => {
       tableNumber: result.tableNumber,
       method: 'PHONEPE',
     });
+    scheduleDisconnectCustomerSessionSockets(result.sessionId, 'payment_settled', 100);
   }
 
   res.json({ ok: true });
 });
 
-paymentsRouter.get('/phonepe/status/:merchantTransactionId', async (req, res) => {
-  const integrations = getExternalIntegrationsStatus();
-  if (!integrations.phonePe.configured) {
-    res.status(503).json({
-      error: 'PhonePe payment gateway credentials are not configured.',
-      code: 'CREDENTIALS_MISSING',
-      missingCredentials: integrations.phonePe.missing,
-    });
-    return;
+paymentsRouter.get(
+  '/phonepe/status/:merchantTransactionId',
+  requireCustomerOrStaffAuth({
+    customerOptions: { allowClosed: true },
+    staffRoles: ['WAITER', 'MANAGER'],
+  }),
+  async (req: AuthenticatedRequest, res) => {
+    const rawTxnId = req.params.merchantTransactionId;
+    const txnId = typeof rawTxnId === 'string' ? rawTxnId.trim() : '';
+    if (!/^[A-Za-z0-9_-]{3,128}$/.test(txnId)) {
+      res.status(400).json({ error: 'Invalid merchant transaction ID format.' });
+      return;
+    }
+
+    const db = getDb();
+    const payRow = db
+      .prepare(
+        `SELECT p.id, p.bill_id, p.restaurant_id, p.method, p.status,
+                b.session_id, b.table_id
+         FROM payments p
+         JOIN bills b ON b.id = p.bill_id
+         WHERE p.provider_ref = ?`
+      )
+      .get(txnId) as
+      | {
+          id: number;
+          bill_id: number;
+          restaurant_id: number;
+          method: string;
+          status: string;
+          session_id: number;
+          table_id: number;
+        }
+      | undefined;
+
+    if (!payRow) {
+      res.status(404).json({ error: 'Payment transaction not found.' });
+      return;
+    }
+
+    if (req.customerSession) {
+      if (
+        payRow.restaurant_id !== req.customerSession.restaurantId ||
+        payRow.session_id !== req.customerSession.sessionId ||
+        payRow.table_id !== req.customerSession.tableId
+      ) {
+        res.status(403).json({ error: 'Forbidden: payment transaction does not belong to your table session.' });
+        return;
+      }
+    } else if (req.staffUser) {
+      if (payRow.restaurant_id !== req.staffUser.restaurantId) {
+        res.status(403).json({ error: 'Forbidden: payment transaction belongs to another restaurant.' });
+        return;
+      }
+    }
+
+    if (payRow.method !== 'PHONEPE') {
+      res.status(400).json({ error: 'Requested transaction is not a PhonePe payment.' });
+      return;
+    }
+
+    const integrations = getExternalIntegrationsStatus();
+    if (!integrations.phonePe.configured) {
+      res.status(503).json({
+        error: 'PhonePe payment gateway credentials are not configured.',
+        code: 'CREDENTIALS_MISSING',
+        missingCredentials: integrations.phonePe.missing,
+      });
+      return;
+    }
+
+    const pathStr = `/pg/v1/status/${env.phonePeMerchantId}/${txnId}`;
+    const xVerify =
+      crypto
+        .createHash('sha256')
+        .update(`${pathStr}${env.phonePeSaltKey}`)
+        .digest('hex') + `###${env.phonePeSaltIndex}`;
+
+    const host =
+      env.phonePeEnv === 'PRODUCTION'
+        ? 'https://api.phonepe.com/apis/hermes'
+        : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
+
+    try {
+      const apiRes = await fetch(`${host}${pathStr}`, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VERIFY': xVerify,
+          'X-MERCHANT-ID': env.phonePeMerchantId,
+        },
+      });
+      const json = (await apiRes.json()) as { success?: boolean; code?: string };
+      res.status(apiRes.ok ? 200 : 502).json(json);
+    } catch (err) {
+      res.status(502).json({
+        error: `Failed to verify PhonePe status: ${err instanceof Error ? err.message : 'Network error'}`,
+      });
+    }
   }
-
-  const txnId = req.params.merchantTransactionId;
-  const pathStr = `/pg/v1/status/${env.phonePeMerchantId}/${txnId}`;
-  const xVerify =
-    crypto
-      .createHash('sha256')
-      .update(`${pathStr}${env.phonePeSaltKey}`)
-      .digest('hex') + `###${env.phonePeSaltIndex}`;
-
-  const host =
-    env.phonePeEnv === 'PRODUCTION'
-      ? 'https://api.phonepe.com/apis/hermes'
-      : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
-
-  try {
-    const apiRes = await fetch(`${host}${pathStr}`, {
-      headers: {
-        'Content-Type': 'application/json',
-        'X-VERIFY': xVerify,
-        'X-MERCHANT-ID': env.phonePeMerchantId,
-      },
-    });
-    const json = (await apiRes.json()) as { success?: boolean; code?: string };
-    res.status(apiRes.ok ? 200 : 502).json(json);
-  } catch (err) {
-    res.status(502).json({
-      error: `Failed to verify PhonePe status: ${err instanceof Error ? err.message : 'Network error'}`,
-    });
-  }
-});
+);
 
 paymentsRouter.get('/status', (_req, res) => {
   res.json({ integrations: getExternalIntegrationsStatus() });

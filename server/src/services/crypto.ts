@@ -19,6 +19,8 @@ export interface CustomerSessionTokenPayload {
   restaurantId: number;
   tableId: number;
   role: 'CUSTOMER';
+  phase?: 'PENDING' | 'VERIFIED';
+  jti?: string;
 }
 
 export function hashPassword(password: string): string {
@@ -38,7 +40,11 @@ export function verifyStaffJwt(token: string): StaffTokenPayload {
 }
 
 export function signCustomerSessionJwt(payload: CustomerSessionTokenPayload): string {
-  return jwt.sign(payload, env.customerSessionSecret, { expiresIn: '8h' });
+  const tokenPayload: CustomerSessionTokenPayload = {
+    ...payload,
+    jti: payload.jti ?? crypto.randomBytes(16).toString('hex'),
+  };
+  return jwt.sign(tokenPayload, env.customerSessionSecret, { expiresIn: '8h' });
 }
 
 export function verifyCustomerSessionJwt(token: string): CustomerSessionTokenPayload {
@@ -70,13 +76,13 @@ export function verifyQrSignature(
 }
 
 export function buildQrString(restaurantId: number, tableId: number, qrToken: string, signature: string): string {
-  return JSON.stringify({
-    v: 1,
-    restaurantId,
-    tableId,
+  const params = new URLSearchParams({
+    restaurantId: String(restaurantId),
+    tableId: String(tableId),
     qrToken,
     signature,
   });
+  return `${env.qrAppUrl}/customer?${params.toString()}`;
 }
 
 export function generateNumericOtp(length = 6): string {
