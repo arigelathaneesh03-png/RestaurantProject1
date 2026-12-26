@@ -275,6 +275,8 @@ export function CustomerApp() {
   const [quizScore, setQuizScore] = useState(0);
 
   const handledUrlQrRef = useRef<string | null>(null);
+  const readyPopupHandledSessionIdRef = useRef<number | null>(null);
+  const verificationInFlightRef = useRef(false);
 
   const loadSessionAndMenu = useCallback(async (tok: string | null) => {
     if (!tok) return;
@@ -283,8 +285,13 @@ export function CustomerApp() {
       setSessionData(sData);
       setGuestNameInput((prev) => prev || sData.session.guest_name || 'Table Guest');
 
-      if (sData.session.status === 'PENDING_VERIFICATION') {
+      if (
+        sData.session.status === 'PENDING_VERIFICATION' &&
+        readyPopupHandledSessionIdRef.current !== sData.session.id
+      ) {
         setShowReadyPopup(true);
+      } else if (sData.session.status !== 'PENDING_VERIFICATION') {
+        setShowReadyPopup(false);
       }
 
       if (['VERIFIED', 'BILL_REQUESTED'].includes(sData.session.status)) {
@@ -340,7 +347,9 @@ export function CustomerApp() {
         setFeedbackSubmitted(false);
       }
       setCustomerToken(res.token);
-      setShowReadyPopup(res.status === 'PENDING_VERIFICATION');
+      setShowReadyPopup(
+        res.status === 'PENDING_VERIFICATION' && readyPopupHandledSessionIdRef.current !== res.sessionId
+      );
       setVerificationRequested(false);
       await loadSessionAndMenu(res.token);
     } catch (err) {
@@ -375,6 +384,7 @@ export function CustomerApp() {
     };
 
     socket.on('session:otp_issued', () => {
+      setShowReadyPopup(false);
       setBannerInfo('Your waiter verified your table! Enter the 6-digit OTP shared by your waiter.');
       syncNow();
     });
@@ -405,15 +415,25 @@ export function CustomerApp() {
     };
   }, [customerToken, loadSessionAndMenu]);
 
+  const handleDismissReadyPopup = () => {
+    readyPopupHandledSessionIdRef.current = sessionData?.session.id ?? null;
+    setShowReadyPopup(false);
+  };
+
   const handleRequestVerification = async () => {
-    if (!customerToken) return;
+    if (!customerToken || verificationInFlightRef.current || verificationRequested) return;
+    verificationInFlightRef.current = true;
     setBannerError('');
     setLoading(true);
     try {
-      await apiFetch('/api/customer/request-verification', {
-        method: 'POST',
-        customerToken,
-      });
+      const res = await apiFetch<{ sessionId?: number; status?: string }>(
+        '/api/customer/request-verification',
+        {
+          method: 'POST',
+          customerToken,
+        }
+      );
+      readyPopupHandledSessionIdRef.current = res.sessionId ?? sessionData?.session.id ?? null;
       setVerificationRequested(true);
       setShowReadyPopup(false);
       setBannerInfo('Request sent to your waiter. They will verify your table and share an OTP.');
@@ -421,6 +441,7 @@ export function CustomerApp() {
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Failed to request verification');
     } finally {
+      verificationInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -796,9 +817,13 @@ export function CustomerApp() {
       // Ignore errors if session already expired, closed, or revoked
     } finally {
       handledUrlQrRef.current = null;
+      readyPopupHandledSessionIdRef.current = null;
+      verificationInFlightRef.current = false;
       localStorage.removeItem(CUSTOMER_TOKEN_KEY);
       setCustomerToken(null);
       setSessionData(null);
+      setShowReadyPopup(false);
+      setVerificationRequested(false);
       setCart([]);
       setReviewOpen(false);
       setBannerError('');
@@ -912,10 +937,10 @@ export function CustomerApp() {
                 <button
                   type="button"
                   onClick={() => void handleRequestVerification()}
-                  disabled={loading}
+                  disabled={loading || verificationRequested}
                   className="w-full py-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm shadow transition cursor-pointer disabled:opacity-50"
                 >
-                  {verificationRequested ? 'Resend Verification Request' : 'Accept & Request Waiter Verification'}
+                  {verificationRequested ? 'Verification Request Sent' : 'Accept & Request Waiter Verification'}
                 </button>
               )}
 
@@ -956,7 +981,7 @@ export function CustomerApp() {
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => setShowReadyPopup(false)}
+                    onClick={handleDismissReadyPopup}
                     className="flex-1 py-2.5 rounded-full border border-stone-300 text-xs font-semibold text-stone-700 cursor-pointer"
                   >
                     Later
@@ -964,8 +989,8 @@ export function CustomerApp() {
                   <button
                     type="button"
                     onClick={() => void handleRequestVerification()}
-                    disabled={loading}
-                    className="flex-1 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                    disabled={loading || verificationRequested}
+                    className="flex-1 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
                     Yes, Ready!
                   </button>
