@@ -10,6 +10,7 @@ import {
   verifyQrSignature,
 } from '../services/crypto.js';
 import { AuthenticatedRequest, requireCustomerSession } from '../middleware/auth.js';
+import { createGeminiTextInteraction, extractGeminiErrorMessage } from '../services/gemini.js';
 import {
   disconnectCustomerSessionSockets,
   emitRealtimeEvent,
@@ -817,6 +818,24 @@ const aiRecommendSchema = z.object({
   cartFoodItemIds: z.array(z.number().int().positive()).default([]),
 });
 
+const CUSTOMER_RECOMMENDATION_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    recommendations: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          foodItemId: { type: 'integer' },
+          reason: { type: 'string' },
+        },
+        required: ['foodItemId', 'reason'],
+      },
+    },
+  },
+  required: ['recommendations'],
+};
+
 customerRouter.post(
   '/ai-recommendations',
   requireCustomerSession(),
@@ -911,32 +930,13 @@ Respond strictly as valid JSON with shape:
 {"recommendations":[{"foodItemId":123,"reason":"short 1-sentence reason"}]}`;
 
     try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          env.geminiModel
-        )}:generateContent?key=${encodeURIComponent(env.geminiApiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json' },
-          }),
-        }
-      );
-
-      const data = (await response.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        error?: { message?: string };
-      };
-
-      if (!response.ok) {
-        res.status(502).json({ error: data.error?.message ?? 'Gemini API request failed' });
-        return;
-      }
-
-      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
-      const parsedAi = JSON.parse(rawText) as {
+      const rawText =
+        (await createGeminiTextInteraction({
+          input: prompt,
+          responseSchema: CUSTOMER_RECOMMENDATION_RESPONSE_SCHEMA,
+        })) || '{}';
+      const cleanedJson = rawText.replace(/^```(?:json)?\s*|\s*```$/g, '').trim() || '{}';
+      const parsedAi = JSON.parse(cleanedJson) as {
         recommendations?: Array<{ foodItemId?: number; reason?: string }>;
       };
 
@@ -965,9 +965,7 @@ Respond strictly as valid JSON with shape:
       res.json({ recommendations: hydrated });
     } catch (err) {
       res.status(502).json({
-        error: `AI recommendation request failed: ${
-          err instanceof Error ? err.message : 'Network error'
-        }`,
+        error: `AI recommendation request failed: ${extractGeminiErrorMessage(err, 'Network error')}`,
       });
     }
   }

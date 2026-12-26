@@ -1820,3 +1820,192 @@ test('External Google Lens HTTPS QR URL Workflow, Multi-Table Isolation & Tamper
   waiterSocket.disconnect();
 });
 
+test('Gemini 3.5 Flash-Lite Interactions API Migration & Error Handling', async () => {
+  assert.equal(env.geminiModel, 'gemini-3.5-flash-lite');
+
+  const managerLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'manager@res.local', password: 'Password123!' }),
+  });
+  const managerToken = managerLogin.data.token;
+
+  const waiterLogin = await api<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'waiter@res.local', password: 'Password123!' }),
+  });
+  const waiterToken = waiterLogin.data.token;
+
+  const qrList = await api<{
+    tables: Array<{ table_id: number; table_number: string; qrPayload: string }>;
+  }>('/api/manager/qr-codes', { staffToken: managerToken });
+  const t1 = qrList.data.tables.find((t) => t.table_number === 'T1')!;
+
+  await api(`/api/waiter/tables/${t1.table_id}/status`, {
+    method: 'PATCH',
+    staffToken: waiterToken,
+    body: JSON.stringify({ status: 'AVAILABLE' }),
+  });
+
+  const scanT1 = await api<{ sessionId: number; token: string }>('/api/customer/qr/verify', {
+    method: 'POST',
+    body: JSON.stringify({ qrPayload: t1.qrPayload }),
+  });
+  assert.equal(scanT1.status, 200);
+  const issueOtp = await api<{ otp: string }>(`/api/waiter/sessions/${scanT1.data.sessionId}/verify`, {
+    method: 'POST',
+    staffToken: waiterToken,
+    body: JSON.stringify({ action: 'ACCEPT' }),
+  });
+  const verifyOtp = await api<{ token: string }>('/api/customer/verify-otp', {
+    method: 'POST',
+    customerToken: scanT1.data.token,
+    body: JSON.stringify({ otp: issueOtp.data.otp }),
+  });
+  const customerToken = verifyOtp.data.token;
+
+  const menuRes = await api<{ items: Array<{ id: number; name: string; is_available: number; price_cents: number }> }>(
+    '/api/customer/menu',
+    { customerToken }
+  );
+  const availDishes = menuRes.data.items.filter((i) => i.is_available === 1);
+  assert.ok(availDishes.length >= 2);
+  const primaryDish = availDishes[0];
+  const recommendedDish = availDishes[1];
+
+  const prevKey = env.geminiApiKey;
+  const origFetch = globalThis.fetch;
+  try {
+    env.geminiApiKey = 'fake-test-gemini-secret-key-987654';
+    const capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let mockMode: 'ok' | 'invalid_key' | 'network_error' = 'ok';
+
+    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const reqUrl = input instanceof Request ? input.url : String(input);
+      if (!reqUrl.includes('generativelanguage.googleapis.com')) {
+        return origFetch(input, init);
+      }
+
+      const rawBody =
+        input instanceof Request ? await input.clone().text() : typeof init?.body === 'string' ? init.body : '{}';
+      const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+      capturedRequests.push({ url: reqUrl, body: parsedBody });
+
+      if (mockMode === 'network_error') {
+        throw new Error(`connect ECONNREFUSED ${env.geminiApiKey}`);
+      }
+
+      if (mockMode === 'invalid_key') {
+        return new Response(
+          JSON.stringify([
+            {
+              error: {
+                code: 400,
+                message: 'API key not valid. Please pass a valid API key.',
+                status: 'INVALID_ARGUMENT',
+              },
+            },
+          ]),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const isJsonSchemaCall = Boolean(parsedBody.response_format);
+      const textPayload = isJsonSchemaCall
+        ? JSON.stringify({
+            recommendations: [
+              { foodItemId: recommendedDish.id, reason: 'Pairs well within your budget.' },
+              { foodItemId: 999999, reason: 'Non-existent dish must be filtered out.' },
+            ],
+          })
+        : '1. Promote top-selling starters with high ratings.\n2. Highlight combo meals.';
+
+      return new Response(
+        JSON.stringify({
+          id: 'int_test_001',
+          status: 'completed',
+          steps: [{ type: 'model_output', content: [{ type: 'text', text: textPayload }] }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    // 1. Customer AI recommendations (including budget preference note) via Interactions API
+    const custAiRes = await api<{ recommendations: Array<{ item: { id: number; name: string; customizationConfig: unknown }; reason: string }> }>(
+      '/api/customer/ai-recommendations',
+      {
+        method: 'POST',
+        customerToken,
+        body: JSON.stringify({
+          selectedFoodItemId: primaryDish.id,
+          preferredDiet: 'ALL',
+          preferenceNote: 'under 400 rupees light meal',
+          cartFoodItemIds: [primaryDish.id],
+        }),
+      }
+    );
+    assert.equal(custAiRes.status, 200);
+    assert.equal(custAiRes.data.recommendations.length, 1);
+    assert.equal(custAiRes.data.recommendations[0].item.id, recommendedDish.id);
+    assert.equal(custAiRes.data.recommendations[0].reason, 'Pairs well within your budget.');
+    assert.ok(custAiRes.data.recommendations[0].item.customizationConfig);
+
+    // 2. Manager AI recommendations via Interactions API
+    const mgrAiRes = await api<{ recommendations: string; generatedAt: string }>(
+      '/api/manager/ai-recommendations',
+      {
+        method: 'POST',
+        staffToken: managerToken,
+      }
+    );
+    assert.equal(mgrAiRes.status, 200);
+    assert.match(mgrAiRes.data.recommendations, /Promote top-selling starters/);
+    assert.ok(mgrAiRes.data.generatedAt);
+
+    // Verify wire protocol of both SDK requests
+    assert.equal(capturedRequests.length, 2);
+    for (const reqInfo of capturedRequests) {
+      assert.match(reqInfo.url, /\/v1\/interactions$/);
+      assert.ok(!reqInfo.url.includes(env.geminiApiKey), 'API key must not be in URL query string');
+      assert.equal(reqInfo.body.model, 'gemini-3.5-flash-lite');
+      assert.equal(typeof reqInfo.body.input, 'string');
+      assert.equal(reqInfo.body.generation_config, undefined);
+    }
+    assert.match(String(capturedRequests[0].body.input), /under 400 rupees light meal/);
+    assert.deepEqual(
+      (capturedRequests[0].body.response_format as { type: string; mime_type: string }).mime_type,
+      'application/json'
+    );
+
+    // 3. Invalid API key handling -> 502 with clean extracted message and no key leak
+    mockMode = 'invalid_key';
+    const invalidKeyCust = await api<{ error: string }>('/api/customer/ai-recommendations', {
+      method: 'POST',
+      customerToken,
+      body: JSON.stringify({ preferredDiet: 'ALL', cartFoodItemIds: [] }),
+    });
+    assert.equal(invalidKeyCust.status, 502);
+    assert.match(invalidKeyCust.data.error, /API key not valid/i);
+    assert.ok(!invalidKeyCust.data.error.includes(env.geminiApiKey));
+
+    const invalidKeyMgr = await api<{ error: string }>('/api/manager/ai-recommendations', {
+      method: 'POST',
+      staffToken: managerToken,
+    });
+    assert.equal(invalidKeyMgr.status, 502);
+    assert.match(invalidKeyMgr.data.error, /API key not valid/i);
+
+    // 4. Network / upstream failure handling -> 502 with sanitized error (never exposes GEMINI_API_KEY)
+    mockMode = 'network_error';
+    const netFailRes = await api<{ error: string }>('/api/customer/ai-recommendations', {
+      method: 'POST',
+      customerToken,
+      body: JSON.stringify({ preferredDiet: 'ALL', cartFoodItemIds: [] }),
+    });
+    assert.equal(netFailRes.status, 502);
+    assert.ok(!netFailRes.data.error.includes(env.geminiApiKey));
+  } finally {
+    globalThis.fetch = origFetch;
+    env.geminiApiKey = prevKey;
+  }
+});
+

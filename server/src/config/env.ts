@@ -76,7 +76,7 @@ export const env = {
   upiVpa: (process.env.UPI_VPA ?? '').trim(),
   upiMerchantName: (process.env.UPI_MERCHANT_NAME ?? '').trim(),
   geminiApiKey: (process.env.GEMINI_API_KEY ?? '').trim(),
-  geminiModel: (process.env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim(),
+  geminiModel: (process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite').trim(),
 };
 
 export function getExternalIntegrationsStatus() {

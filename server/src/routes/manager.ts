@@ -10,6 +10,7 @@ import { getDb, runInTransaction } from '../db/connection.js';
 import { defaultCustomizationForCategory } from '../db/schema.js';
 import { AuthenticatedRequest, requireStaffAuth } from '../middleware/auth.js';
 import { buildQrString, hashPassword, signQrPayload } from '../services/crypto.js';
+import { createGeminiTextInteraction, extractGeminiErrorMessage } from '../services/gemini.js';
 import { disconnectCustomerSessionSockets, emitRealtimeEvent } from '../realtime/socket.js';
 
 export const managerRouter = Router();
@@ -991,34 +992,11 @@ Sales data: ${JSON.stringify(salesSummary)}
 Customer reviews: ${JSON.stringify(recentReviews)}`;
 
   try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        env.geminiModel
-      )}:generateContent?key=${encodeURIComponent(env.geminiApiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-        }),
-      }
-    );
-
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      error?: { message?: string };
-    };
-
-    if (!response.ok) {
-      res.status(502).json({ error: data.error?.message ?? 'Gemini API request failed' });
-      return;
-    }
-
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    const text = await createGeminiTextInteraction({ input: prompt });
     res.json({ recommendations: text, generatedAt: new Date().toISOString() });
   } catch (err) {
     res.status(502).json({
-      error: `AI request failed: ${err instanceof Error ? err.message : 'Network error'}`,
+      error: `AI request failed: ${extractGeminiErrorMessage(err, 'Network error')}`,
     });
   }
 });
