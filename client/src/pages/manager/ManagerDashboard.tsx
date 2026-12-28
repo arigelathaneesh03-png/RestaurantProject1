@@ -1553,7 +1553,7 @@ export function ManagerDashboard() {
                         onClick={() => void handleRotateQr(Number(t.table_id))}
                         className="flex-1 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" /> Rotate
+                        <RefreshCw className="w-3.5 h-3.5" /> Refresh
                       </button>
                     </div>
                     {typeof t.qrPayload === 'string' && (
